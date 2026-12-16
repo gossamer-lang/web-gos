@@ -1,0 +1,172 @@
+// An Atom feed (RFC 4287), for readers that follow a site.
+//
+//     use web::feed
+//
+//     let posts = feed::Feed {
+//         title: "Ada's notes"
+//         url: "https://example.com/blog/"
+//         self_url: "https://example.com/blog/feed.xml"
+//         author: "Ada"
+//         entries: #[feed::Entry { title, url, updated, html }]
+//     }
+//     feed::respond(posts)?
+//
+// Every URL is absolute: a reader opens the feed with no page to resolve a
+// relative one against.
+use std::{errors, http, time}
+
+/// A feed and its entries, newest first.
+#[derive(Debug, PartialEq)]
+pub struct Feed {
+    pub title: String
+    /// The page the feed follows.
+    pub url: String
+    /// Where the feed itself is.
+    pub self_url: String
+    /// Who wrote the entries that name no author of their own.
+    pub author: String
+    pub subtitle: String = ""
+    /// The language of the text (`en`, `pt-BR`), when it has one.
+    pub language: String = ""
+    pub entries: Vec<Entry> = #[]
+}
+
+/// One post of a feed.
+#[derive(Debug, PartialEq)]
+pub struct Entry {
+    pub title: String
+    /// The post's page.
+    pub url: String
+    pub updated: time::Time
+    /// What names the post for good, when its URL may change.
+    pub id: String = ""
+    pub published: Option<time::Time> = None
+    pub author: String = ""
+    /// Plain text; "" for none.
+    pub summary: String = ""
+    /// The post as HTML; "" for none.
+    pub html: String = ""
+}
+
+/// The feed as an XML document. It was last updated when its newest entry was,
+/// or now when it has none.
+pub fn atom(feed: Feed) -> Result<String, errors::Error> {
+    let newest = feed.entries.max_by_key(|e| e.updated.unix_ms()).map(|e| e.updated).unwrap_or(time::Time::now())
+    let mut out = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+    out += if feed.language == "" { "<feed xmlns=\"http://www.w3.org/2005/Atom\">\n" } else { f"<feed xmlns=\"http://www.w3.org/2005/Atom\" xml:lang=\"{xml_text(feed.language)}\">\n" }
+    out += element("title", feed.title)
+    if feed.subtitle != "" { out += element("subtitle", feed.subtitle) }
+    out += f"<link rel=\"alternate\" type=\"text/html\" href=\"{xml_text(feed.url)}\"/>\n"
+    out += f"<link rel=\"self\" type=\"application/atom+xml\" href=\"{xml_text(feed.self_url)}\"/>\n"
+    out += element("id", feed.self_url)
+    out += element("updated", newest.format_rfc3339()?)
+    out += f"<author>{element("name", feed.author).trim()}</author>\n"
+    for entry in feed.entries {
+        out += "<entry>\n"
+        out += element("title", entry.title)
+        out += f"<link rel=\"alternate\" type=\"text/html\" href=\"{xml_text(entry.url)}\"/>\n"
+        out += element("id", if entry.id == "" { entry.url } else { entry.id })
+        out += element("updated", entry.updated.format_rfc3339()?)
+        if let Some(at) = entry.published { out += element("published", at.format_rfc3339()?) }
+        if entry.author != "" { out += f"<author>{element("name", entry.author).trim()}</author>\n" }
+        if entry.summary != "" { out += element("summary", entry.summary) }
+        if entry.html != "" { out += f"<content type=\"html\">{xml_text(entry.html)}</content>\n" }
+        out += "</entry>\n"
+    }
+    Ok(out + "</feed>\n")
+}
+
+/// The feed as the response to a request for it.
+pub fn respond(feed: Feed) -> Result<http::Response, errors::Error> {
+    Ok(http::Response { status: 200, body: atom(feed)?, content_type: "application/atom+xml; charset=utf-8" })
+}
+
+fn element(name: String, text: String) -> String {
+    f"<{name}>{xml_text(text)}</{name}>\n"
+}
+
+// `text` as XML character data. XML 1.0 has no way to write most control
+// characters, so they are left out.
+pub(package) fn xml_text(text: String) -> String {
+    let mut out = ""
+    for c in text {
+        match c {
+            '&' => out += "&amp;"
+            '<' => out += "&lt;"
+            '>' => out += "&gt;"
+            '"' => out += "&quot;"
+            '\t' | '\n' | '\r' => out.push(c)
+            _ => if c as u32 >= 0x20 && c != '\u{FFFE}' && c != '\u{FFFF}' { out.push(c) }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        std::{errors, time}
+        std::encoding::xml
+        super::{Entry, Feed, atom, respond}
+    }
+
+    fn at(day: i64) -> time::Time {
+        time::Time::from_unix(1_709_596_800 + day * 86_400)
+    }
+
+    fn sample() -> Feed {
+        Feed {
+            title: "Ada & friends"
+            url: "https://example.com/?a=1&b=2"
+            self_url: "https://example.com/feed.xml"
+            author: "Ada"
+            language: "en"
+            entries: #[
+                Entry { title: "First <post>", url: "https://example.com/1", updated: at(0), html: "<p>Hi</p>" }
+                Entry { title: "Second", url: "https://example.com/2", updated: at(2), id: "tag:example.com,2024:2", published: Some(at(1)), author: "Bob", summary: "short" }
+            ]
+        }
+    }
+
+    #[test]
+    fn a_feed_is_well_formed_and_escapes_its_text() -> Result<(), errors::Error> {
+        let text = atom(sample())?
+        assert(xml::parse(text).is_ok(), text)
+        assert(text.contains("<title>Ada &amp; friends</title>"), text)
+        assert(text.contains("<title>First &lt;post&gt;</title>"), text)
+        assert(text.contains("href=\"https://example.com/?a=1&amp;b=2\""), text)
+        assert(text.contains("<content type=\"html\">&lt;p&gt;Hi&lt;/p&gt;</content>"), text)
+        assert(text.contains("xml:lang=\"en\""), text)
+        Ok(())
+    }
+
+    #[test]
+    fn the_feed_is_as_new_as_its_newest_entry_and_an_id_may_differ_from_the_url() -> Result<(), errors::Error> {
+        let text = atom(sample())?
+        let head = text.split_once("<entry>").map(|(head, _)| head).unwrap_or("")
+        assert(head.contains("<updated>2024-03-07T00:00:00Z</updated>"), head)
+        assert(text.contains("<id>https://example.com/1</id>"), text)
+        assert(text.contains("<id>tag:example.com,2024:2</id>"), text)
+        assert(text.contains("<published>2024-03-06T00:00:00Z</published>"), text)
+        assert(text.contains("<author><name>Bob</name></author>"), text)
+        Ok(())
+    }
+
+    #[test]
+    fn control_characters_xml_cannot_carry_are_left_out() -> Result<(), errors::Error> {
+        let mut feed = sample()
+        feed.title = "a\u{0}b\u{8}c\td"
+        let text = atom(feed)?
+        assert(text.contains("<title>abc\td</title>"), text)
+        assert(xml::parse(text).is_ok())
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_feed_is_still_a_feed() -> Result<(), errors::Error> {
+        let r = respond(Feed { title: "t", url: "https://e.com/", self_url: "https://e.com/f", author: "a" })?
+        assert_eq((r.status, r.content_type), (200, "application/atom+xml; charset=utf-8"))
+        assert(xml::parse(r.body).is_ok())
+        Ok(())
+    }
+}

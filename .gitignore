@@ -1,0 +1,4 @@
+target/
+.gos-cache/
+project.lock
+rust/binding/target/

@@ -1,0 +1,76 @@
+hs256 token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJhY21lIiwic3ViIjoidXNlci0xIn0.ZqfLADEPO-bvRrJRjvKSjaU3WPB1o3lJEUM0G63yGN8
+hs256 claims Ok("{\"iss\":\"acme\",\"sub\":\"user-1\"}")
+verify with issuer Ok("{\"iss\":\"acme\",\"sub\":\"user-1\"}")
+wrong issuer true
+header Ok("{\"alg\":\"HS256\",\"typ\":\"JWT\"}")
+as HS384 true
+eddsa token eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJhY21lIiwic3ViIjoidXNlci0xIn0.nk3sCisBmQJtxgYBjFsRD7Ny3icgzIBYqWq5etR-ulfBWMeySGAOvsM5caq3eXT8d8CTrGSYf7-HuMhCsJ8qBA
+eddsa claims Ok("{\"iss\":\"acme\",\"sub\":\"user-1\"}")
+none alg true
+signed eyJ1c2VyIjoiYWRhIn0.QL5AdG3tH_o3YYaNxN8ODlAOA-dhhZFVxl_pnJqqLvI -> Ok("{\"user\":\"ada\"}")
+wrong key true, tampered true
+encrypted false: Ok("{\"role\":\"admin\"}")
+encrypted true: Ok("{\"role\":\"admin\"}")
+no cookie Err(session: cookie not present)
+with_session sets a cookie true
+bad aes key true
+token shape 2 parts
+self true, wrong key true
+weak key Err(csrf: key must be at least 32 bytes)
+mismatch Err(csrf: token mismatch)
+same origin Ok(())
+foreign origin Err(csrf: origin not allowed)
+bearer only Ok(())
+form field true Ok(())
+safe method Ok(())
+cookie attributes true
+len 3, name 2, missing 0
+get name: must not be empty; too short
+collect: age: must be >= 0; name: must not be empty; name: too short
+fields #["age", "name"], first code required
+nested: signup.age: must be >= 0; signup.name: must not be empty; signup.name: too short
+good signup true
+base64url -_-_ true true
+traceparent sent back true
+handler error kept true
+spans 3: #["GET /orders", "POST /fail", "GET /boom"]
+child of caller true
+status codes #[false, true, true]
+locale de: Grüß dich, 5. März 2024
+sniffed Some("image/gif") None
+ranges Part(5, 5) Part(7, 3) Unsatisfiable
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<title>T</title>
+<link rel="alternate" type="text/html" href="https://e.com/"/>
+<link rel="self" type="application/atom+xml" href="https://e.com/f"/>
+<id>https://e.com/f</id>
+<updated>2024-03-05T00:00:00Z</updated>
+<author><name>Ada</name></author>
+<entry>
+<title>A &amp; B</title>
+<link rel="alternate" type="text/html" href="https://e.com/1"/>
+<id>https://e.com/1</id>
+<updated>2024-03-05T00:00:00Z</updated>
+<content type="html">&lt;p&gt;x&lt;/p&gt;</content>
+</entry>
+</feed>
+<h1>Über <em>uns</em></h1>
+<ul>
+<li><input type="checkbox" checked disabled> <code>a</code> b</li>
+<li>&lt;i&gt;</li>
+</ul>
+<table>
+<thead>
+<tr><th align="right">n</th></tr>
+</thead>
+<tbody>
+<tr><td align="right">1</td></tr>
+</tbody>
+</table>
+missing cert true
+get 200 GET /hello x=1 [] h3 text/plain; charset=utf-8
+post 200 POST /echo  [payload]
+server stopped true
+unanswered request timed out true
+zero timeout refused true

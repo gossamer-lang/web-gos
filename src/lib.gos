@@ -1,0 +1,30 @@
+// web: the web-application layer over `std::http`. `std::http` keeps the
+// server, the router, middleware composition, cookies, forms, multipart,
+// server-sent events, static files, WebSockets, and health checks; this
+// library adds what an application builds on top:
+//
+// - `web::session`: signed or sealed session cookies, or server-side
+//   sessions behind a `Backend`.
+// - `web::csrf`: cross-site request forgery protection.
+// - `web::jwt`: JSON Web Tokens.
+// - `web::validate`: field validation that reports every problem at once,
+//   and the password rule.
+// - `web::form`: HTML forms bound to a struct, with per-field errors.
+// - `web::mail`: sending email over SMTP, or to the console or a folder.
+// - `web::throttle`: failure counts over a sliding window.
+// - `web::proxy`: the client's address and URL behind a trusted proxy.
+// - `web::tracing`: request spans over the `trace` library.
+// - `web::h3`: HTTP/3 over QUIC, with the `h3` feature.
+// - `web::base64url`: the unpadded URL-safe base64 tokens and cookies carry.
+// - `web::mcp`: MCP servers for agents, over stdio or Streamable HTTP.
+// - `web::i18n`: the language a browser asks for, typed message catalogs, and
+//   dates written in each language.
+// - `web::media`: what an uploaded file really is, size limits, and sending
+//   it back whole or in ranges.
+// - `web::feed`: Atom feeds.
+// - `web::sitemap`: sitemaps, the list of a site's pages search engines read.
+// - `web::markdown`: Markdown to HTML that is safe whoever wrote it.
+//
+// Application state needs no library: build the router from closures that
+// capture the pool, the cache, and the configuration, and each handler reads
+// what it captured.

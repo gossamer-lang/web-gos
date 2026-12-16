@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  GOSSAMER_REPO: gossamer-lang/gossamer
+  # The toolchain release CI installs: the oldest one this library supports.
+  GOSSAMER_VERSION: v0.93.0
+  RUSTUP_TOOLCHAIN: 1.95.0
+
+jobs:
+  static:
+    name: fmt and lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the Gossamer toolchain
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/${GOSSAMER_REPO}/main/scripts/install.sh" | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - run: gos --version
+      - name: Fetch the dependencies
+        run: gos fetch
+      - name: Format and lint
+        run: ./quick-check.sh
+
+  # The unit suite, then the parity program on all four tiers.
+  linux:
+    name: test and tier parity (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install LLVM 22 for native builds
+        run: |
+          # `llvm.sh` is the LLVM project's own apt repository installer; LLVM 22
+          # is the major rustc bundles and no Ubuntu archive carries it.
+          wget -qO /tmp/llvm.sh https://apt.llvm.org/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 22
+          echo "GOS_LLVM_OPT=/usr/lib/llvm-22/bin/opt" >> "$GITHUB_ENV"
+          echo "GOS_LLC=/usr/lib/llvm-22/bin/llc" >> "$GITHUB_ENV"
+      - name: Install the Gossamer toolchain
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/${GOSSAMER_REPO}/main/scripts/install.sh" | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - run: gos --version
+      - name: Fetch the dependencies
+        run: gos fetch
+      - name: Test
+        run: gos test .
+      - name: Tier parity (VM, JIT, debug and release native)
+        run: tests/parity/run.sh
+      - name: Run every example
+        run: |
+          for dir in examples/*/; do
+            (cd "$dir" && gos fetch && gos run .)
+          done
+
+  # The binding crate: formatting, Clippy and its unit suite on each platform,
+  # and the library's unit suite on the VM.
+  platforms:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+          - name: macOS
+            os: macos-15
+          - name: Windows
+            os: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the Gossamer toolchain (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/${GOSSAMER_REPO}/main/scripts/install.sh" | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install the Gossamer toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release download $env:GOSSAMER_VERSION --repo $env:GOSSAMER_REPO --pattern 'gos-*-windows-x86_64.zip' --dir "$env:RUNNER_TEMP\gos-dist"
+          Expand-Archive -Path (Get-ChildItem "$env:RUNNER_TEMP\gos-dist\*.zip").FullName -DestinationPath "$env:RUNNER_TEMP\gos-dist\gos"
+          $bin = (Get-ChildItem "$env:RUNNER_TEMP\gos-dist\gos" -Recurse -Filter gos.exe | Select-Object -First 1).DirectoryName
+          Add-Content $env:GITHUB_PATH $bin
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: rustfmt, clippy
+      - run: gos --version
+      - name: Fetch the dependencies
+        run: gos fetch
+      - name: Format, Clippy and tests of the binding crate
+        run: tools/check-rust.sh
+      - name: Library tests
+        run: gos test .

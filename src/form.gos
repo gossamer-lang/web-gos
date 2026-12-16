@@ -1,0 +1,240 @@
+// HTML forms bound to a struct. `bind::<T>` reads the request's fields (a
+// URL-encoded or multipart body, or a GET form's query) into a `T`, reading
+// each as the type its field declares, and keeps what was typed and what was
+// wrong with it, field by field, so the form can be shown again:
+//
+//     use web::{form, validate}
+//
+//     struct Signup { name: String  age: i64  newsletter: bool = false }
+//
+//     let f = form::bind::<Signup>(request)
+//     match f.value {
+//         Some(signup) if f.is_valid() => save(signup)
+//         _ => show_again(f.view())
+//     }
+//
+// A checkbox that is not ticked sends nothing, so a `bool` field the request
+// leaves out is `false`; a number field left empty takes the field's default,
+// or `None` for an `Option`.
+use {
+    std::http
+    std::http::{form, multipart}
+    std::encoding::json
+    crate::{mcp, validate}
+}
+
+/// A form's submitted text, the value it binds to, and what is wrong with it.
+pub struct Form<T> {
+    /// Each field's text as submitted, for showing the form again.
+    pub values: Map<String, String> = {}
+    /// The problems by field; one that belongs to no field is under `""`.
+    pub errors: validate::Errors = validate::Errors::new()
+    /// The bound value, when every field read as its type.
+    pub value: Option<T> = None
+
+    /// Whether the form bound and nothing is wrong with it.
+    pub fn is_valid(&self) -> bool {
+        self.value.is_some() && self.errors.is_empty()
+    }
+
+    /// Records `message` against `field`, as a check the view makes after
+    /// binding does (a name already taken).
+    pub fn add_error(&mut self, field: String, message: String, code: String = "invalid") {
+        self.errors.add(field, validate::FieldError::new(field, message, code))
+    }
+
+    /// The form as a page shows it again: each field's text, and each
+    /// field's errors joined, with the fields `hidden` names left empty
+    /// (passwords, which a page never sends back).
+    ///
+    /// Every field `T` declares is in both maps, empty where nothing was typed
+    /// or nothing is wrong, so a template reads any field without checking
+    /// for it first.
+    pub fn view(&self, hidden: [String] = []) -> View {
+        let mut values: Map<String, String> = {}
+        let mut errors: Map<String, String> = {}
+        for (name, _) in kinds(mcp::schema::<T>()) {
+            values[name] = if hidden.contains(name) { "" } else { self.values.get(name).unwrap_or("") }
+            errors[name] = ""
+        }
+        for field in self.errors.fields() {
+            errors[field] = self.errors.get(field)
+        }
+        View { values, errors, valid: self.is_valid() }
+    }
+}
+
+/// A form as a template reads it: `.values.name`, `.errors.name`.
+#[derive(Debug, PartialEq)]
+pub struct View {
+    pub values: Map<String, String> = {}
+    pub errors: Map<String, String> = {}
+    pub valid: bool = false
+}
+
+/// The fields `r` carries as a struct of type `T`: each read as the type its
+/// field declares, each problem recorded against its field.
+pub fn bind<T>(r: http::Request) -> Form<T> {
+    let mut out: Form<T> = Form {}
+    let fields = submitted(r)
+    let mut doc = json::Value::object()
+    for (name, kind) in kinds(mcp::schema::<T>()) {
+        let Some(text) = fields.iter().find(|(k, _)| k == name).map(|(_, v)| v) else {
+            if kind == "boolean" {
+                json::set(&mut doc, name, json::Value::Bool(false))
+            }
+            continue
+        }
+        out.values[name] = text
+        match read(kind, text) {
+            Ok(Some(value)) => { let _ = json::set(&mut doc, name, value) }
+            Ok(None) => {}
+            Err(message) => out.add_error(name, message)
+        }
+    }
+    if !out.errors.is_empty() {
+        return out
+    }
+    match json::from_value::<T>(doc) {
+        Ok(value) => out.value = Some(value)
+        Err(e) => {
+            let field, message = blame(e.message())
+            out.add_error(field, message, code: if message == "is required" { "required" } else { "invalid" })
+        }
+    }
+    out
+}
+
+/// `bind`, then `T`'s own checks, whose errors join the form's.
+pub fn bind_valid<T: validate::Validate>(r: http::Request) -> Form<T> {
+    let mut out = bind::<T>(r)
+    if let Some(value) = out.value && let Err(found) = value.validate() {
+        out.errors.merge_with_prefix("", found)
+    }
+    out
+}
+
+// Each property the schema declares, with the JSON type it names.
+fn kinds(schema: json::Value) -> Vec<(String, String)> {
+    let properties = json::get(schema, "properties").and_then(|p| json::entries(p)).unwrap_or(#[])
+    properties.map(|(name, property)| (name, json::get(property, "type").and_then(|t| json::as_str(t)).unwrap_or("")))
+}
+
+// `text` read as `kind`: `None` for an empty number, which leaves the field to
+// its default.
+fn read(kind: String, text: String) -> Result<Option<json::Value>, String> {
+    let trimmed = text.trim()
+    match kind {
+        "integer" => {
+            if trimmed == "" { return Ok(None) }
+            trimmed.to_i64().map(|n| Some(json::Value::Int(n))).ok_or("must be a whole number")
+        }
+        "number" => {
+            if trimmed == "" { return Ok(None) }
+            trimmed.to_f64().map(|n| Some(json::Value::Float(n))).ok_or("must be a number")
+        }
+        "boolean" => Ok(Some(json::Value::Bool(!#["", "false", "0", "off", "no"].contains(trimmed.to_lowercase()))))
+        _ => Ok(Some(json::Value::String(text)))
+    }
+}
+
+// The field a decode error names, and what to say about it.
+fn blame(message: String) -> (String, String) {
+    if let Some(rest) = message.strip_prefix("missing field `") {
+        return (rest.trim_end_matches('`'), "is required")
+    }
+    match message.split_once(": ") {
+        Some((field, rest)) if !field.contains(" ") => (field, rest)
+        _ => ("", message)
+    }
+}
+
+// The fields `r` submits, in order: a URL-encoded or multipart body, or the
+// query string.
+fn submitted(r: http::Request) -> Vec<(String, String)> {
+    let content_type = r.headers.iter().find(|(k, _)| k.to_lowercase() == "content-type").map(|(_, v)| v).unwrap_or("")
+    let media = content_type.split(";").first().unwrap_or("").trim().to_lowercase()
+    match media {
+        "application/x-www-form-urlencoded" => form::Form::parse(r.body).pairs
+        "multipart/form-data" => {
+            let parts = multipart::parse(r.raw_body, multipart::boundary(content_type))
+            parts.filter(|p| p.filename == "").map(|p| (p.name, String::from_utf8(p.content).unwrap_or("")))
+        }
+        _ => r.query_pairs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        std::http
+        crate::validate
+        super::{bind, bind_valid}
+    }
+
+    struct Signup {
+        name: String
+        age: i64
+        score: Option<f64>
+        newsletter: bool = false
+        level: i64 = 1
+    }
+
+    impl validate::Validate for Signup {
+        fn validate(&self) -> Result<(), validate::Errors> {
+            let mut errors = validate::Errors::new()
+            if self.age < 13 {
+                errors.add("age", validate::FieldError::new("age", "must be 13 or older", "min"))
+            }
+            errors.into_result()
+        }
+    }
+
+    fn post(body: String) -> http::Request {
+        http::Request { method: "POST", path: "/", query: "", headers: #[("Content-Type", "application/x-www-form-urlencoded")], body }
+    }
+
+    #[test]
+    fn fields_read_as_their_types_and_defaults_fill_the_rest() {
+        let f = bind::<Signup>(post("name=Ada+L&age=36&newsletter=on&score="))
+        assert(f.is_valid(), f"{f.errors.collect()}")
+        let Some(s) = f.value else { return }
+        assert_eq(s.name, "Ada L")
+        assert_eq(s.age, 36)
+        assert(s.newsletter)
+        assert(s.score.is_none())
+        assert_eq(s.level, 1)
+        assert_eq(f.values["age"], "36")
+        let empty = super::Form::<Signup> {}.view()
+        assert_eq(empty.values["name"], "")
+        assert_eq(empty.errors["name"], "")
+    }
+
+    #[test]
+    fn each_problem_lands_on_its_field_and_the_text_is_kept() {
+        let f = bind::<Signup>(post("name=Bo&age=twelve"))
+        assert(!f.is_valid())
+        assert_eq(f.view().errors["age"], "must be a whole number")
+        assert_eq(f.view().values["age"], "twelve")
+        let missing = bind::<Signup>(post("age=40"))
+        assert_eq(missing.errors.of("name").map(|e| e.code), #["required"])
+    }
+
+    #[test]
+    fn the_types_own_checks_join_the_forms_errors() {
+        let f = bind_valid::<Signup>(post("name=Kim&age=9"))
+        assert(!f.is_valid())
+        assert_eq(f.view().errors["age"], "must be 13 or older")
+        assert(bind_valid::<Signup>(post("name=Kim&age=30")).is_valid())
+    }
+
+    #[test]
+    fn a_get_form_reads_the_query_and_a_multipart_body_reads_its_text_parts() {
+        let get = http::Request { method: "GET", path: "/", query: "name=Q&age=20", query_pairs: #[("name", "Q"), ("age", "20")], headers: #[], body: "" }
+        assert(bind::<Signup>(get).is_valid())
+        let body = "--XX\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nMia\r\n--XX\r\nContent-Disposition: form-data; name=\"age\"\r\n\r\n41\r\n--XX--\r\n"
+        let multi = http::Request { method: "POST", path: "/", query: "", headers: #[("Content-Type", "multipart/form-data; boundary=XX")], body, raw_body: body.bytes() }
+        let f = bind::<Signup>(multi)
+        assert(f.is_valid(), f"{f.errors.collect()}")
+    }
+}

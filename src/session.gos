@@ -1,0 +1,271 @@
+// Sessions held in a cookie the server can trust: signed with HMAC-SHA-256,
+// so the client can read but not change it, or sealed with AES-256-GCM, so
+// it can do neither. The cookie carries the whole session.
+//
+// A server-side session keeps the data in a `Backend` instead, and the cookie
+// carries only the session's signed id, so the server can end a session
+// (`destroy_in`) and a session holds more than a cookie can:
+//
+//     let backend = session::Memory::new()
+//     let id, data = match session::load_from(store, backend, request)? {
+//         Some(found) => found
+//         None => (session::new_id()?, "")
+//     }
+//     let response = session::save_to(store, backend, response, id, data + "+")?
+//
+//     use web::session
+//
+//     let store = session::signed(key)
+//     let current = session::load(store, request).unwrap_or("")
+//     let response = session::save(store, response, f"{current}+")?
+use {
+    std::crypto::{aead, hmac, rand, subtle}
+    std::encoding::hex
+    std::{errors, time}
+    std::http
+    std::http::cookie
+    std::sync::MutexCell
+    crate::base64url
+}
+
+/// Where and how a session cookie is kept.
+pub struct Store {
+    /// The HMAC key of a signed store, the 32-byte AES key of a sealed one.
+    pub key: Vec<u8>
+    pub cookie_name: String = "gos_session"
+    /// Whether the cookie is sealed (unreadable) rather than signed.
+    pub encrypted: bool = false
+    /// Whether the cookie is sent only over HTTPS.
+    pub secure: bool = true
+    pub max_age_secs: i64 = 86400
+}
+
+/// A store whose cookie the client can read but not change.
+pub fn signed(key: Vec<u8>) -> Store { Store { key } }
+
+/// A store whose cookie the client can neither read nor change. `key` must
+/// be 32 bytes.
+pub fn encrypted(key: Vec<u8>) -> Store { Store { key, encrypted: true } }
+
+/// `value` with an HMAC-SHA-256 signature: `<payload>.<tag>`, both base64url.
+pub fn sign(value: String, secret: Vec<u8>) -> String {
+    let payload = base64url::encode(value.bytes())
+    let tag = hmac::sha256_mac(secret, payload.bytes())
+    f"{payload}.{base64url::encode(tag)}"
+}
+
+/// The value `signed` carries, when its signature is `secret`'s.
+pub fn verify(signed: String, secret: Vec<u8>) -> Result<String, errors::Error> {
+    let Some((payload, tag_text)) = signed.split_once(".") else {
+        return Err(errors::new("session: missing separator"))
+    }
+    let tag = base64url::decode(tag_text).map_err(|_| errors::new("session: signature decode"))?
+    if !subtle::constant_time_eq(hmac::sha256_mac(secret, payload.bytes()), tag) {
+        return Err(errors::new("session: bad signature"))
+    }
+    let bytes = base64url::decode(payload).map_err(|_| errors::new("session: payload decode"))?
+    String::from_utf8(bytes).map_err(|_| errors::new("session: payload not utf-8"))
+}
+
+/// `response` with the cookie holding `data`.
+pub fn save(store: Store, response: http::Response, data: String) -> Result<http::Response, errors::Error> {
+    let value = encode(store, data)?
+    let attributes = f"; Path=/; HttpOnly{max_age(store.max_age_secs)}{secure(store.secure)}; SameSite=Lax"
+    Ok(response.with_header("set-cookie", cookie::serialize(store.cookie_name, value) + attributes))
+}
+
+/// The session `request` carries, when its cookie is present and the store's.
+pub fn load(store: Store, request: http::Request) -> Result<String, errors::Error> {
+    let raw = cookie_value(request, store.cookie_name)
+    if raw == "" { return Err(errors::new("session: cookie not present")) }
+    if store.encrypted { open(store.key, raw) } else { verify(raw, store.key) }
+}
+
+/// Loads the session (empty when there is none), passes it through `update`,
+/// and saves what `update` answers on `response`.
+pub fn with_session(store: Store, request: http::Request, response: http::Response, update: Fn(String) -> String) -> Result<http::Response, errors::Error> {
+    let current = match load(store, request) {
+        Ok(data) => data
+        Err(_) => ""
+    }
+    save(store, response, update(current))
+}
+
+/// `response` with the store's cookie removed, ending the session the cookie
+/// carries.
+pub fn clear(store: Store, response: http::Response) -> http::Response {
+    response.with_header("set-cookie", cookie::serialize(store.cookie_name, "") + f"; Path=/; HttpOnly; Max-Age=0{secure(store.secure)}; SameSite=Lax")
+}
+
+/// Where server-side sessions are kept, by id.
+pub trait Backend {
+    /// The data of session `id`, or `None` when there is none or it expired.
+    fn load(&self, id: String) -> Result<Option<String>, errors::Error>
+    /// Keeps `data` as session `id` until `expires_ms` (Unix milliseconds).
+    fn save(&self, id: String, data: String, expires_ms: i64) -> Result<(), errors::Error>
+    /// Ends session `id`.
+    fn destroy(&self, id: String) -> Result<(), errors::Error>
+}
+
+/// A fresh session id: 32 random bytes, base64url.
+pub fn new_id() -> Result<String, errors::Error> {
+    Ok(base64url::encode(rand::bytes(32)?))
+}
+
+/// The id and data of the server-side session `request`'s cookie names, when
+/// the cookie is the store's and `backend` still holds the session.
+pub fn load_from<B: Backend>(store: Store, backend: B, request: http::Request) -> Result<Option<(String, String)>, errors::Error> {
+    let raw = cookie_value(request, store.cookie_name)
+    if raw == "" {
+        return Ok(None)
+    }
+    let Ok(id) = verify(raw, store.key) else {
+        return Ok(None)
+    }
+    Ok(backend.load(id)?.map(|data| (id, data)))
+}
+
+/// `response` with session `id` kept in `backend` as `data`, and the cookie
+/// naming it.
+pub fn save_to<B: Backend>(store: Store, backend: B, response: http::Response, id: String, data: String) -> Result<http::Response, errors::Error> {
+    backend.save(id, data, now_ms() + store.max_age_secs * 1000)?
+    let attributes = f"; Path=/; HttpOnly{max_age(store.max_age_secs)}{secure(store.secure)}; SameSite=Lax"
+    Ok(response.with_header("set-cookie", cookie::serialize(store.cookie_name, sign(id, store.key)) + attributes))
+}
+
+/// `response` with session `id` ended in `backend` and its cookie removed.
+pub fn destroy_in<B: Backend>(store: Store, backend: B, response: http::Response, id: String) -> Result<http::Response, errors::Error> {
+    backend.destroy(id)?
+    Ok(clear(store, response))
+}
+
+/// Server-side sessions kept in this process's memory. Copies share one
+/// table.
+pub struct Memory {
+    sessions: MutexCell<Map<String, (String, i64)>> = MutexCell::new({})
+
+    /// An empty table.
+    pub fn new() -> Memory {
+        Memory {}
+    }
+}
+
+impl Backend for Memory {
+    fn load(&self, id: String) -> Result<Option<String>, errors::Error> {
+        let now = now_ms()
+        Ok(self.sessions.with(|m| match m.get(id) {
+            Some((data, expires)) => if expires > now { Some(data) } else { None }
+            None => None
+        }))
+    }
+
+    fn save(&self, id: String, data: String, expires_ms: i64) -> Result<(), errors::Error> {
+        let _ = self.sessions.update(|mut m| {
+            m[id] = (data, expires_ms)
+            m
+        })
+        Ok(())
+    }
+
+    fn destroy(&self, id: String) -> Result<(), errors::Error> {
+        let _ = self.sessions.update(|mut m| {
+            let _ = m.remove(id)
+            m
+        })
+        Ok(())
+    }
+}
+
+fn now_ms() -> i64 {
+    time::now()
+}
+
+fn encode(store: Store, data: String) -> Result<String, errors::Error> {
+    if store.encrypted { seal(store.key, data) } else { Ok(sign(data, store.key)) }
+}
+
+// The nonce is the plaintext's HMAC under the key, so each distinct session
+// seals under its own nonce and the cookie needs no random source.
+fn seal(key: Vec<u8>, data: String) -> Result<String, errors::Error> {
+    let plaintext = data.bytes()
+    let nonce = hmac::sha256_mac(key, plaintext).slice(0, 12)?
+    let sealed = aead::aes_256_gcm_seal(key, nonce, plaintext, #[])?
+    Ok(f"{hex::encode(nonce)}.{hex::encode(sealed)}")
+}
+
+fn open(key: Vec<u8>, cookie: String) -> Result<String, errors::Error> {
+    let Some((nonce_text, sealed_text)) = cookie.split_once(".") else {
+        return Err(errors::new("session: bad framing"))
+    }
+    let opened = aead::aes_256_gcm_open(key, hex::decode(nonce_text)?, hex::decode(sealed_text)?, #[])?
+    String::from_utf8(opened).map_err(|_| errors::new("session: payload not utf-8"))
+}
+
+fn cookie_value(request: http::Request, name: String) -> String {
+    let mut found = ""
+    for (key, value) in request.headers {
+        if key.to_lowercase() == "cookie" {
+            for (cookie_name, cookie_value) in cookie::parse_cookie_header(value) {
+                if cookie_name == name { found = cookie_value }
+            }
+        }
+    }
+    found
+}
+
+fn max_age(secs: i64) -> String { if secs > 0 { f"; Max-Age={secs}" } else { "" } }
+
+fn secure(on: bool) -> String { if on { "; Secure" } else { "" } }
+
+#[cfg(test)]
+mod tests {
+    use std::errors
+    use std::http
+    use super::{Memory, destroy_in, encrypted, load, load_from, new_id, save, save_to, sign, signed, verify}
+
+    fn request_with(cookie_header: String) -> http::Request {
+        http::Request { method: "GET", path: "/", query: "", query_pairs: #[], headers: #[("Cookie", cookie_header)], body: "", raw_body: #[], peer_addr: "" }
+    }
+
+    #[test]
+    fn a_signed_value_verifies_only_under_its_key_and_unchanged() -> Result<(), errors::Error> {
+        let key: Vec<u8> = #[1, 2, 3, 4]
+        let token = sign("{\"user\":\"ada\"}", key)
+        assert_eq(verify(token, key)?, "{\"user\":\"ada\"}")
+        assert(verify(token, #[9]).is_err())
+        assert(verify("x" + token, key).is_err())
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_session_loads_back_from_its_cookie() -> Result<(), errors::Error> {
+        for store in #[signed(#[5; 32]), encrypted(#[6; 32])] {
+            let response = save(store, http::Response::text(200, ""), "cart=3")?
+            let set_cookie = response.headers[0].1
+            let pair = set_cookie.split(";").first().unwrap_or("")
+            assert_eq(load(store, request_with(pair))?, "cart=3")
+            assert(load(store, request_with("other=1")).is_err())
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_server_side_session_lives_in_the_backend_until_destroyed() -> Result<(), errors::Error> {
+        let store = signed(#[7; 32])
+        let backend = Memory {}
+        let id = new_id()?
+        let response = save_to(store, backend, http::Response::text(200, ""), id, "cart=3")?
+        let pair = response.headers[0].1.split(";").first().unwrap_or("")
+        assert(!pair.contains("cart"), "the cookie carries the id, not the data")
+        let Some((found, data)) = load_from(store, backend, request_with(pair))? else {
+            return Err(errors::new("the saved session loads"))
+        }
+        assert_eq(found, id)
+        assert_eq(data, "cart=3")
+        let ended = destroy_in(store, backend, http::Response::text(200, ""), id)?
+        assert(ended.headers[0].1.contains("Max-Age=0"))
+        assert(load_from(store, backend, request_with(pair))?.is_none())
+        assert(load_from(store, backend, request_with("gos_session=forged.value"))?.is_none())
+        Ok(())
+    }
+}

@@ -1,0 +1,42 @@
+// The URL-safe base64 of RFC 4648 section 5, without padding: the form
+// tokens and signed cookies carry.
+use {std::encoding::base64, std::errors}
+
+/// `bytes` in URL-safe base64, unpadded.
+pub fn encode(bytes: Vec<u8>) -> String {
+    base64::encode(bytes).replace("+", "-").replace("/", "_").trim_end_matches("=")
+}
+
+/// The bytes the unpadded URL-safe base64 `text` spells. A `+`, `/`, or
+/// `=` is refused, as is a length no encoding produces.
+pub fn decode(text: String) -> Result<Vec<u8>, errors::Error> {
+    if text.contains("+") || text.contains("/") || text.contains("=") || text.byte_len() % 4 == 1 {
+        return Err(errors::new(f"base64url: `{text}` is not unpadded URL-safe base64"))
+    }
+    let mut standard = text.replace("-", "+").replace("_", "/")
+    while standard.byte_len() % 4 != 0 { standard += "=" }
+    base64::decode(standard)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::errors
+    use super::{decode, encode}
+
+    #[test]
+    fn encoding_is_unpadded_and_url_safe_and_round_trips() -> Result<(), errors::Error> {
+        let bytes: Vec<u8> = #[251, 255, 191, 0, 1]
+        let text = encode(bytes)
+        assert_eq(text, "-_-_AAE")
+        assert_eq(decode(text)?, bytes)
+        Ok(())
+    }
+
+    #[test]
+    fn padding_standard_alphabet_and_impossible_lengths_are_refused() {
+        assert(decode("ab+c").is_err())
+        assert(decode("ab/c").is_err())
+        assert(decode("YQ==").is_err())
+        assert(decode("abcde").is_err())
+    }
+}

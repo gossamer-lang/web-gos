@@ -1,0 +1,50 @@
+// HTTP request tracing over the `trace` library: each request becomes a
+// span, the child of the caller's when the request carries a `traceparent`
+// header, and the response carries the span's own `traceparent` back.
+//
+//     use web::tracing
+//
+//     let tracer = trace::Tracer::new()
+//     http::serve(addr, tracing::traced(tracer, handler))?
+use {std::errors, std::http, trace}
+
+/// `handler` with every request recorded as a span of `tracer`, named
+/// `<method> <path>`. A response at 500 or above, or an `Err`, ends the span
+/// with an error status.
+pub fn traced(tracer: trace::Tracer, handler: Fn(http::Request) -> Result<http::Response, errors::Error>) -> Fn(http::Request) -> Result<http::Response, errors::Error> {
+    |request: http::Request| {
+        let name = f"{request.method} {request.path}"
+        let mut span = match trace::SpanContext::parse_traceparent(header(request, "traceparent")) {
+            Some(parent) => tracer.start_span_with_parent(name, parent)
+            None => tracer.start_span(name)
+        }
+        span.set_attribute("http.request.method", request.method)
+        span.set_attribute("url.path", request.path)
+        let traceparent = span.context().to_traceparent()
+        match handler(request) {
+            Ok(response) => {
+                span.set_attribute("http.response.status_code", f"{response.status}")
+                span.set_status(if response.status >= 500 {
+                    trace::SpanStatus::Error(f"status {response.status}")
+                } else {
+                    trace::SpanStatus::Ok
+                })
+                let _ = span.end()
+                Ok(response.with_header("traceparent", traceparent))
+            }
+            Err(e) => {
+                span.set_status(trace::SpanStatus::Error(e.message()))
+                let _ = span.end()
+                Err(e)
+            }
+        }
+    }
+}
+
+fn header(request: http::Request, name: String) -> String {
+    let mut found = ""
+    for (key, value) in request.headers {
+        if key.to_lowercase() == name { found = value }
+    }
+    found
+}

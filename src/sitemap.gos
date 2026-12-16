@@ -1,0 +1,130 @@
+// A sitemap (sitemaps.org protocol 0.9): the pages of a site a search engine
+// should read, with when each last changed.
+//
+//     use web::sitemap
+//
+//     let pages = #[sitemap::Url { loc: "https://example.com/", changefreq: "daily" }]
+//     sitemap::respond(sitemap::xml(pages)?)
+//
+// One sitemap lists at most `MAX_URLS` pages; a site with more lists them in
+// several and names those in an index (`sitemap::index`).
+use {
+    std::{errors, http, time}
+    crate::feed::xml_text
+}
+
+/// The most pages one sitemap may list, by the protocol.
+pub const MAX_URLS: i64 = 50000
+
+/// The values `changefreq` may take.
+pub const CHANGEFREQS: [String; 7] = ["always", "hourly", "daily", "weekly", "monthly", "yearly", "never"]
+
+/// A page of the site, or in an index a sitemap.
+#[derive(Debug, PartialEq)]
+pub struct Url {
+    /// The page's absolute URL.
+    pub loc: String
+    /// When the page last changed; `None` when unknown.
+    pub lastmod: Option<time::Time> = None
+    /// How often the page changes, one of `CHANGEFREQS`; "" when unsaid.
+    pub changefreq: String = ""
+    /// The page's weight against the site's others, from 0.0 to 1.0.
+    pub priority: Option<f64> = None
+}
+
+fn check(u: Url) -> Result<(), errors::Error> {
+    if !u.loc.starts_with("https://") && !u.loc.starts_with("http://") {
+        return Err(errors::new(f"sitemap: {u.loc} is no absolute http or https URL"))
+    }
+    if u.changefreq != "" && !CHANGEFREQS.contains(u.changefreq) {
+        return Err(errors::new(f"sitemap: {u.loc}: changefreq {u.changefreq} is none of {CHANGEFREQS.join(", ")}"))
+    }
+    if let Some(p) = u.priority && (p < 0.0 || p > 1.0) {
+        return Err(errors::new(f"sitemap: {u.loc}: priority {p} is outside 0.0 to 1.0"))
+    }
+    Ok(())
+}
+
+fn lastmod(u: Url) -> Result<String, errors::Error> {
+    match u.lastmod {
+        Some(t) => Ok(f"<lastmod>{t.utc().format_rfc3339()?}</lastmod>")
+        None => Ok("")
+    }
+}
+
+/// The sitemap listing `urls`, as an XML document. A URL that is not absolute,
+/// a `changefreq` or `priority` the protocol has no place for, and more than
+/// `MAX_URLS` pages are each an error.
+pub fn xml(urls: Vec<Url>) -> Result<String, errors::Error> {
+    if urls.len() > MAX_URLS {
+        return Err(errors::new(f"sitemap: {urls.len()} pages is more than one sitemap lists ({MAX_URLS}); split them and list the parts in an index"))
+    }
+    let mut out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+    for u in urls {
+        check(u)?
+        out += f"<url><loc>{xml_text(u.loc)}</loc>{lastmod(u)?}"
+        if u.changefreq != "" { out += f"<changefreq>{u.changefreq}</changefreq>" }
+        if let Some(p) = u.priority { out += f"<priority>{p:.1}</priority>" }
+        out += "</url>\n"
+    }
+    Ok(out + "</urlset>\n")
+}
+
+/// The sitemap index naming the sitemaps `maps`, each by its `loc` and
+/// `lastmod`.
+pub fn index(maps: Vec<Url>) -> Result<String, errors::Error> {
+    if maps.len() > MAX_URLS {
+        return Err(errors::new(f"sitemap: {maps.len()} sitemaps is more than one index lists ({MAX_URLS})"))
+    }
+    let mut out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+    for m in maps {
+        check(m)?
+        out += f"<sitemap><loc>{xml_text(m.loc)}</loc>{lastmod(m)?}</sitemap>\n"
+    }
+    Ok(out + "</sitemapindex>\n")
+}
+
+/// `document`, a sitemap or an index, as the response to a request for it.
+pub fn respond(document: String) -> http::Response {
+    http::Response { status: 200, body: document, content_type: "application/xml; charset=utf-8" }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        std::{errors, time}
+        std::encoding::xml
+        super::{MAX_URLS, Url, index, respond}
+    }
+
+    #[test]
+    fn a_sitemap_lists_each_page_with_what_is_known_of_it() -> Result<(), errors::Error> {
+        let pages = #[
+            Url { loc: "https://example.com/" }
+            Url { loc: "https://example.com/a?x=1&y=2", lastmod: Some(time::Time::from_unix(1_765_800_000)), changefreq: "weekly", priority: Some(0.8) }
+        ]
+        let doc = super::xml(pages)?
+        assert(doc.contains("<url><loc>https://example.com/</loc></url>"), doc)
+        assert(doc.contains("<loc>https://example.com/a?x=1&amp;y=2</loc><lastmod>2025-12-15T12:00:00Z</lastmod><changefreq>weekly</changefreq><priority>0.8</priority>"), doc)
+        assert(xml::parse(doc).is_ok(), "the sitemap is well-formed XML")
+        assert_eq(respond(doc).content_type, "application/xml; charset=utf-8")
+        Ok(())
+    }
+
+    #[test]
+    fn what_the_protocol_has_no_place_for_is_refused() {
+        assert(super::xml(#[Url { loc: "/relative" }]).is_err())
+        assert(super::xml(#[Url { loc: "https://e.com/", changefreq: "sometimes" }]).is_err())
+        assert(super::xml(#[Url { loc: "https://e.com/", priority: Some(1.5) }]).is_err())
+        let many = (0..=MAX_URLS).map(|i| Url { loc: f"https://e.com/{i}" }).collect::<Vec<Url>>()
+        assert(super::xml(many).is_err_and(|e| e.message().contains("index")))
+    }
+
+    #[test]
+    fn an_index_names_its_sitemaps() -> Result<(), errors::Error> {
+        let doc = index(#[Url { loc: "https://e.com/sitemap.xml?section=1" }, Url { loc: "https://e.com/sitemap.xml?section=2" }])?
+        assert(doc.contains("<sitemapindex"), doc)
+        assert(doc.contains("<sitemap><loc>https://e.com/sitemap.xml?section=2</loc></sitemap>"), doc)
+        Ok(())
+    }
+}

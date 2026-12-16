@@ -1,0 +1,145 @@
+// Who a request came from, and the URL it was made to, when the server sits
+// behind a reverse proxy. The forwarded headers (`X-Forwarded-For`,
+// `X-Forwarded-Proto`, `X-Forwarded-Host`) are read only when the socket peer
+// is a proxy the site trusts: anyone else could write them, so trusting them
+// from everyone would let a caller choose its own address.
+//
+//     use web::proxy
+//
+//     let proxies = proxy::Proxies { trusted: #["10.0.0.0/8"] }
+//     let ip = proxy::client_ip(request, proxies)
+//     let link = proxy::base_url(request, proxies) + "/reset/" + token
+use {
+    std::http
+    std::net::netip
+}
+
+/// The proxies whose forwarded headers are believed: addresses
+/// (`"10.0.0.7"`) or prefixes (`"10.0.0.0/8"`, `"fd00::/8"`).
+#[derive(Debug, PartialEq)]
+pub struct Proxies {
+    pub trusted: Vec<String> = #[]
+}
+
+impl Proxies {
+    /// Whether `ip` is one of the trusted proxies.
+    pub fn trusts(&self, ip: String) -> bool {
+        let addr = normalized(ip)
+        if addr == "" {
+            return false
+        }
+        self.trusted.any(|entry| {
+            if entry.contains("/") {
+                match netip::Prefix::parse(entry) {
+                    Ok(prefix) => prefix.contains(addr)
+                    Err(_) => false
+                }
+            } else {
+                normalized(entry) == addr
+            }
+        })
+    }
+}
+
+/// The socket peer's address, without its port.
+pub fn peer_ip(r: http::Request) -> String {
+    let host = netip::host_of(r.peer_addr)
+    if host != "" { host } else { r.peer_addr }
+}
+
+/// The client's address: the socket peer, or, when the peer is a trusted
+/// proxy, the nearest address in `X-Forwarded-For` that is not one.
+pub fn client_ip(r: http::Request, proxies: Proxies) -> String {
+    let peer = peer_ip(r)
+    if !proxies.trusts(peer) {
+        return peer
+    }
+    let chain = header_list(r, "x-forwarded-for")
+    for hop in chain.rev() {
+        if !proxies.trusts(hop) && netip::is_valid(hop) {
+            return normalized(hop)
+        }
+    }
+    chain.first().map(normalized).filter(|ip| ip != "").unwrap_or(peer)
+}
+
+/// `https` when the request reached the server over TLS as the trusted proxy
+/// reports it in `X-Forwarded-Proto`; `http` otherwise.
+pub fn scheme(r: http::Request, proxies: Proxies) -> String {
+    if proxies.trusts(peer_ip(r)) && let Some(proto) = header_list(r, "x-forwarded-proto").first() {
+        if proto.to_lowercase() == "https" { return "https" }
+    }
+    "http"
+}
+
+/// The host the client asked for: `X-Forwarded-Host` from a trusted proxy,
+/// else the `Host` header.
+pub fn host(r: http::Request, proxies: Proxies) -> String {
+    if proxies.trusts(peer_ip(r)) && let Some(forwarded) = header_list(r, "x-forwarded-host").first() {
+        return forwarded
+    }
+    header(r, "host")
+}
+
+/// The scheme and host the client used: `https://example.com`.
+pub fn base_url(r: http::Request, proxies: Proxies) -> String {
+    f"{scheme(r, proxies)}://{host(r, proxies)}"
+}
+
+// `ip` in its canonical form, or "" when it is not an address.
+fn normalized(ip: String) -> String {
+    netip::normalize(ip).unwrap_or("")
+}
+
+// The value of header `name`, matched without case; "" when absent.
+fn header(r: http::Request, name: String) -> String {
+    r.headers.iter().find(|(k, _)| k.to_lowercase() == name).map(|(_, v)| v.trim()).unwrap_or("")
+}
+
+// Header `name`'s comma-separated items in order, over every line it has.
+fn header_list(r: http::Request, name: String) -> Vec<String> {
+    let mut out: Vec<String> = #[]
+    for (k, v) in r.headers {
+        if k.to_lowercase() == name {
+            for item in v.split(",") {
+                let trimmed = item.trim()
+                if trimmed != "" { out.push(trimmed) }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        std::http
+        super::{Proxies, base_url, client_ip, peer_ip}
+    }
+
+    fn request(peer: String, headers: Vec<(String, String)>) -> http::Request {
+        http::Request { method: "GET", path: "/", query: "", headers, body: "", peer_addr: peer }
+    }
+
+    #[test]
+    fn forwarded_headers_count_only_from_a_trusted_proxy() {
+        let proxies = Proxies { trusted: #["10.0.0.0/8"] }
+        let forwarded = #[("X-Forwarded-For", "203.0.113.9, 10.0.0.3"), ("X-Forwarded-Proto", "https"), ("X-Forwarded-Host", "example.com"), ("Host", "internal:8000")]
+        let via_proxy = request("10.0.0.2:5555", forwarded)
+        assert_eq(client_ip(via_proxy, proxies), "203.0.113.9")
+        assert_eq(base_url(via_proxy, proxies), "https://example.com")
+        let direct = request("198.51.100.4:4444", forwarded)
+        assert_eq(client_ip(direct, proxies), "198.51.100.4")
+        assert_eq(base_url(direct, proxies), "http://internal:8000")
+    }
+
+    #[test]
+    fn the_peer_loses_its_port_and_an_address_entry_matches_exactly() {
+        assert_eq(peer_ip(request("[::1]:9000", #[])), "::1")
+        assert_eq(peer_ip(request("127.0.0.1:9000", #[])), "127.0.0.1")
+        let proxies = Proxies { trusted: #["127.0.0.1"] }
+        let r = request("127.0.0.1:1", #[("X-Forwarded-For", "192.0.2.1")])
+        assert_eq(client_ip(r, proxies), "192.0.2.1")
+        assert(!proxies.trusts("127.0.0.2"))
+    }
+}

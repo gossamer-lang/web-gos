@@ -1,0 +1,161 @@
+// Failure counts over a sliding window, for refusing a caller who keeps
+// failing: wrong passwords, mailed codes asked for too often, API keys past
+// their budget. Each `Rule` names a key and the most failures it may have in
+// the window, so one attempt can be judged several ways at once:
+//
+//     use web::throttle
+//
+//     let limiter = throttle::Limiter { store: throttle::Memory::new(), window_ms: 600_000 }
+//     let rules = #[
+//         throttle::Rule { key: f"pair:{ip}:{name}", max: 5 }
+//         throttle::Rule { key: f"ip:{ip}", max: 10 }
+//         throttle::Rule { key: f"name:{name}", max: 20 }
+//     ]
+//     if limiter.blocked(rules, now)? { return locked_out() }
+//     if !password_ok { limiter.record(rules, now)? }
+//
+// Keying the tightest rule on the (address, name) pair means an attacker
+// cannot lock an account's owner out by failing from elsewhere; the wider
+// rules catch rotation in either part.
+use {
+    std::errors
+    std::sync::MutexCell
+}
+
+/// Where failures are kept: in memory for one process, or a database table a
+/// fleet of servers shares.
+pub trait Store {
+    /// Records one failure of `key` at `at_ms`.
+    fn record(&self, key: String, at_ms: i64) -> Result<(), errors::Error>
+    /// How many failures `key` has at or after `since_ms`.
+    fn count_since(&self, key: String, since_ms: i64) -> Result<i64, errors::Error>
+    /// Forgets every failure of `key`.
+    fn clear(&self, key: String) -> Result<(), errors::Error>
+    /// Forgets every failure older than `before_ms`.
+    fn prune(&self, before_ms: i64) -> Result<(), errors::Error>
+}
+
+/// A key and the most failures it may have within the window.
+#[derive(Debug, PartialEq)]
+pub struct Rule {
+    pub key: String
+    pub max: i64
+}
+
+/// Judges attempts against rules over a sliding window of `window_ms`.
+pub struct Limiter<S: Store> {
+    pub store: S
+    pub window_ms: i64 = 600_000
+}
+
+impl<S: Store> Limiter<S> {
+    /// Whether any rule has reached its most failures in the window ending at
+    /// `now_ms`.
+    pub fn blocked(&self, rules: Vec<Rule>, now_ms: i64) -> Result<bool, errors::Error> {
+        let since = now_ms - self.window_ms
+        for rule in rules {
+            if self.store.count_since(rule.key, since)? >= rule.max {
+                return Ok(true)
+            }
+        }
+        Ok(false)
+    }
+
+    /// Records one event (a failure, a call) under every rule's key, and
+    /// forgets events the window has passed.
+    pub fn record(&self, rules: Vec<Rule>, now_ms: i64) -> Result<(), errors::Error> {
+        for rule in rules {
+            self.store.record(rule.key, now_ms)?
+        }
+        self.store.prune(now_ms - self.window_ms)
+    }
+
+    /// Forgets the failures of `key`, as after a success.
+    pub fn clear(&self, key: String) -> Result<(), errors::Error> {
+        self.store.clear(key)
+    }
+}
+
+/// Failures kept in this process's memory. Copies share one table.
+pub struct Memory {
+    failures: MutexCell<Map<String, Vec<i64>>> = MutexCell::new({})
+
+    /// An empty table.
+    pub fn new() -> Memory {
+        Memory {}
+    }
+}
+
+impl Store for Memory {
+    fn record(&self, key: String, at_ms: i64) -> Result<(), errors::Error> {
+        let _ = self.failures.update(|mut m| {
+            m.or_insert(key, #[]).push(at_ms)
+            m
+        })
+        Ok(())
+    }
+
+    fn count_since(&self, key: String, since_ms: i64) -> Result<i64, errors::Error> {
+        Ok(self.failures.with(|m| match m.get(key) {
+            Some(times) => times.filter(|t| t >= since_ms).len()
+            None => 0
+        }))
+    }
+
+    fn clear(&self, key: String) -> Result<(), errors::Error> {
+        let _ = self.failures.update(|mut m| {
+            let _ = m.remove(key)
+            m
+        })
+        Ok(())
+    }
+
+    fn prune(&self, before_ms: i64) -> Result<(), errors::Error> {
+        let _ = self.failures.update(|m| {
+            let mut kept: Map<String, Vec<i64>> = {}
+            for (key, times) in m {
+                let recent = times.filter(|t| t >= before_ms)
+                if !recent.is_empty() { kept[key] = recent }
+            }
+            kept
+        })
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        std::errors
+        super::{Limiter, Memory, Rule}
+    }
+
+    fn rules(ip: String, name: String) -> Vec<Rule> {
+        #[Rule { key: f"pair:{ip}:{name}", max: 3 }, Rule { key: f"ip:{ip}", max: 5 }]
+    }
+
+    #[test]
+    fn a_key_is_blocked_at_its_maximum_and_freed_when_the_window_passes() -> Result<(), errors::Error> {
+        let limiter = Limiter { store: Memory {}, window_ms: 1000 }
+        for t in #[0, 10, 20] {
+            assert(!limiter.blocked(rules("1.2.3.4", "ada"), t)?)
+            limiter.record(rules("1.2.3.4", "ada"), t)?
+        }
+        assert(limiter.blocked(rules("1.2.3.4", "ada"), 30)?)
+        assert(!limiter.blocked(rules("1.2.3.4", "bob"), 30)?, "another name from the address still has room")
+        assert(!limiter.blocked(rules("1.2.3.4", "ada"), 1015)?, "the oldest failure left the window")
+        Ok(())
+    }
+
+    #[test]
+    fn a_wider_rule_catches_rotation_and_clear_forgets_a_key() -> Result<(), errors::Error> {
+        let limiter = Limiter { store: Memory {} }
+        for name in #["a", "b", "c", "d", "e"] {
+            limiter.record(rules("5.6.7.8", name), 0)?
+        }
+        assert(limiter.blocked(rules("5.6.7.8", "f"), 1)?, "five names from one address reach the address rule")
+        limiter.clear("ip:5.6.7.8")?
+        assert(!limiter.blocked(rules("5.6.7.8", "f"), 1)?)
+        Ok(())
+    }
+}

@@ -1,0 +1,8 @@
+[project]
+id = "dev.gossamer/web-parity"
+version = "0.1.0"
+gossamer-version = "^v0.86.0"
+
+[dependencies]
+"github.com/gossamer-lang/web-gos" = { path = "../..", features = ["h3"] }
+"github.com/gossamer-lang/trace-gos" = { git = "https://github.com/gossamer-lang/trace-gos", tag = "v0.1.0" }

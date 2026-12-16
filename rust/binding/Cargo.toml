@@ -1,0 +1,54 @@
+[package]
+name = "web-binding"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+gossamer-binding = "0.75.19"
+serde_json = "1"
+sha2 = { version = "0.10", default-features = false, features = ["std"] }
+hmac = "0.12"
+# JWT signatures: ES256 and EdDSA sign and verify; RS* verifies through `ring`.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std", "pem", "pkcs8"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast", "pkcs8", "pem", "rand_core"] }
+ring = "0.17"
+x509-parser = "0.18"
+# HTTP/3, with the `h3` feature: QUIC transport and HTTP/3 framing on one
+# shared tokio runtime.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
+h3 = { version = "0.0.8", optional = true }
+h3-quinn = { version = "0.0.10", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"], optional = true }
+webpki-roots = { version = "1", optional = true }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros"], optional = true }
+http = { version = "1", optional = true }
+bytes = { version = "1", optional = true }
+parking_lot = { version = "0.12", optional = true }
+base64 = { version = "0.22", optional = true }
+thiserror = { version = "2", optional = true }
+
+[features]
+h3 = [
+    "dep:quinn",
+    "dep:h3",
+    "dep:h3-quinn",
+    "dep:rustls",
+    "dep:webpki-roots",
+    "dep:tokio",
+    "dep:http",
+    "dep:bytes",
+    "dep:parking_lot",
+    "dep:base64",
+    "dep:thiserror",
+]
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rand_core = "0.6"
+getrandom = "0.3"

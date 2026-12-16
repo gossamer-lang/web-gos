@@ -1,0 +1,72 @@
+// An authenticated JSON API: a login that answers a signed session cookie
+// and a bearer token, a route that reads the session back, and a route the
+// token guards. The server binds port 0 before it serves, so the client in
+// `main` connects to the address it reads back.
+//
+//   POST /login        session cookie plus an HS256 token for the posted user
+//   GET  /me           the user the session cookie names
+//   GET  /orders/{id}  the order, for a request carrying the token
+
+use {std::errors, std::http, std::http::middleware, std::http::router, web::{jwt, session}}
+
+const SESSION_KEY: [u8; 32] = [7; 32]
+const TOKEN_KEY: [u8; 32] = [9; 32]
+
+fn store() -> session::Store { session::Store { key: SESSION_KEY.to_vec(), secure: false } }
+
+fn login(r: http::Request) -> Result<http::Response, errors::Error> {
+    let claims = f"{{\"sub\":\"{r.body}\"}}"
+    let token = jwt::sign_hs("HS256", claims, TOKEN_KEY.to_vec())?
+    session::save(store(), http::Response::text(200, token), r.body)
+}
+
+fn me(r: http::Request) -> Result<http::Response, errors::Error> {
+    match session::load(store(), r) {
+        Ok(user) => Ok(http::Response::text(200, user))
+        Err(_) => Ok(http::Response::text(401, "no session"))
+    }
+}
+
+fn get_order(r: http::Request) -> Result<http::Response, errors::Error> {
+    let authorized = middleware::bearer_ok(r, |token| jwt::verify_hs(token, "HS256", TOKEN_KEY.to_vec(), 0).is_ok())
+    if !authorized {
+        return Ok(http::Response::text(401, "unauthorized"))
+    }
+    match r.path_int("id") {
+        Some(id) => Ok(http::Response::json(200, f"{{\"order\":{id}}}"))
+        None => Ok(http::Response::text(400, "bad order id"))
+    }
+}
+
+fn header_of(response: http::Response, name: String) -> String {
+    for (key, value) in response.headers {
+        if key.to_lowercase() == name { return value }
+    }
+    ""
+}
+
+fn main() -> Result<(), errors::Error> {
+    let app = router::Router::new().post("/login", login).get("/me", me).get("/orders/{id}", get_order)
+    let server = http::Server::new()
+    server.listen("127.0.0.1:0")?
+    let base = "http://" + server.addr()
+    let serving = spawn(|| server.serve(app))
+
+    let logged_in = http::request("POST", base + "/login", "ada", #[])?
+    let token = logged_in.body
+    let cookie = header_of(logged_in, "set-cookie").split(";").first().unwrap_or("")
+    println(f"login status={logged_in.status} token parts={token.split(".").len()}")
+
+    let who = http::request("GET", base + "/me", "", #[("Cookie", cookie)])?
+    println(f"me status={who.status} body={who.body}")
+
+    let order = http::request("GET", base + "/orders/42", "", #[("Authorization", "Bearer " + token)])?
+    println(f"order status={order.status} body={order.body}")
+
+    let refused = http::request("GET", base + "/orders/42", "", #[])?
+    println(f"no token status={refused.status}")
+
+    println(f"drained {server.shutdown(2000)}")
+    let _ = serving.join()
+    Ok(())
+}

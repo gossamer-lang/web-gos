@@ -1,0 +1,562 @@
+// MCP (the Model Context Protocol) servers: tools and resources an agent
+// reaches over stdio or over Streamable HTTP.
+//
+//     use web::mcp
+//
+//     let server = mcp::Server { name: "notes", version: "1.0.0", tools: #[..] }
+//     server.serve_stdio()?
+//
+// A tool's own failure is a result with `is_error` set, which the agent reads;
+// a JSON-RPC error means the request itself was wrong.
+use {
+    std::{errors, http, io}
+    std::crypto::rand
+    std::encoding::{hex, json}
+    std::sync::MutexCell
+}
+
+/// The protocol versions served, newest first; a client asking for another
+/// is offered the newest.
+pub const PROTOCOL_VERSIONS: [String; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"]
+
+const PARSE_ERROR: i64 = -32700
+const INVALID_REQUEST: i64 = -32600
+const METHOD_NOT_FOUND: i64 = -32601
+const INVALID_PARAMS: i64 = -32602
+const INTERNAL_ERROR: i64 = -32603
+const RESOURCE_NOT_FOUND: i64 = -32002
+
+/// The largest request body the HTTP transport reads.
+pub const MAX_BODY_BYTES: i64 = 1_048_576
+
+/// A tool an agent calls: its name, what it does, the JSON Schema of its
+/// arguments, and the function that answers a call.
+pub struct Tool {
+    pub name: String
+    pub description: String
+    pub input_schema: json::Value
+    pub run: Fn(json::Value) -> ToolResult
+}
+
+/// What a tool call answers: text for the agent, optionally the same as
+/// structured JSON, and whether the call failed.
+pub struct ToolResult {
+    pub text: String
+    pub structured: Option<json::Value> = None
+    pub is_error: bool = false
+}
+
+/// A document an agent reads by its URI.
+pub struct Resource {
+    pub uri: String
+    pub name: String
+    pub mime_type: String
+    pub text: String
+}
+
+/// Tools a server learns at each request instead of holding: `list` answers
+/// them for `tools/list`, after the server's own, and `call` runs one by
+/// name, answering `None` for a name it does not have.
+pub struct Dynamic {
+    pub list: Fn() -> Result<Vec<Tool>, errors::Error>
+    pub call: Fn(String, json::Value) -> Option<ToolResult>
+}
+
+/// An MCP server: its name and version as clients see them, guidance for the
+/// agent, its tools and resources, and any tools it learns per request.
+pub struct Server {
+    pub name: String
+    pub version: String
+    pub instructions: String = ""
+    pub tools: Vec<Tool> = #[]
+    pub resources: Vec<Resource> = #[]
+    pub dynamic: Option<Dynamic> = None
+}
+
+impl Server {
+    /// The reply to one JSON-RPC message, or `None` for a notification.
+    pub fn handle(&self, message: String) -> Option<String> {
+        let reply = match json::parse(message) {
+            Ok(msg) => self.reply_to(msg)
+            Err(_) => Some(failure(json::Value::Null, PARSE_ERROR, "parse error"))
+        }
+        reply.map(|r| json::encode(r).unwrap_or_else(|e| {
+            json::encode(failure(json::get(r, "id").unwrap_or(json::Value::Null), INTERNAL_ERROR, f"{e}"))
+                .unwrap_or("")
+        }))
+    }
+
+    /// Reads newline-delimited messages from stdin and writes each reply on its
+    /// own line to stdout, until stdin ends.
+    pub fn serve_stdio(&self) -> Result<(), errors::Error> {
+        let input = io::stdin()
+        let out = io::stdout()
+        loop {
+            let mut line = ""
+            if input.read_line(&mut line)? == 0 {
+                return Ok(())
+            }
+            let message = line.trim()
+            if message == "" {
+                continue
+            }
+            if let Some(reply) = self.handle(message) {
+                out.write_str(reply + "\n")
+                out.flush()
+            }
+        }
+    }
+
+    fn reply_to(&self, msg: json::Value) -> Option<json::Value> {
+        let id = json::get(msg, "id")
+        let method = json::get(msg, "method").and_then(|m| json::as_str(m))
+        let version = json::get(msg, "jsonrpc").and_then(|v| json::as_str(v))
+        if version != Some("2.0") || (method.is_none() && id.is_none()) {
+            return Some(failure(id.unwrap_or(json::Value::Null), INVALID_REQUEST, "not a JSON-RPC 2.0 request"))
+        }
+        let Some(id) = id else {
+            return None
+        }
+        let Some(method) = method else {
+            return None
+        }
+        let params = json::get(msg, "params").unwrap_or(json::Value::object())
+        Some(match self.answer(method, params) {
+            Ok(result) => object(#[("jsonrpc", json::Value::String("2.0")), ("id", id), ("result", result)])
+            Err((code, message)) => failure(id, code, message)
+        })
+    }
+
+    fn answer(&self, method: String, params: json::Value) -> Result<json::Value, (i64, String)> {
+        match method {
+            "initialize" => Ok(self.initialize(params))
+            "ping" => Ok(json::Value::object())
+            "tools/list" => self.list_tools()
+            "tools/call" => self.call(params)
+            "resources/list" => Ok(object(#[("resources", json::Value::Array(self.resources.map(|r| object(#[
+                ("uri", json::Value::String(r.uri))
+                ("name", json::Value::String(r.name))
+                ("mimeType", json::Value::String(r.mime_type))
+            ]))))]))
+            "resources/read" => self.read(params)
+            _ => Err((METHOD_NOT_FOUND, f"unknown method {method}"))
+        }
+    }
+
+    fn initialize(&self, params: json::Value) -> json::Value {
+        let asked = json::get(params, "protocolVersion").and_then(|v| json::as_str(v)).unwrap_or("")
+        let version = if PROTOCOL_VERSIONS.contains(asked) { asked } else { PROTOCOL_VERSIONS[0] }
+        let mut result = object(#[
+            ("protocolVersion", json::Value::String(version))
+            ("capabilities", object(#[("tools", json::Value::object()), ("resources", json::Value::object())]))
+            ("serverInfo", object(#[("name", json::Value::String(self.name)), ("version", json::Value::String(self.version))]))
+        ])
+        if self.instructions != "" {
+            json::set(&mut result, "instructions", json::Value::String(self.instructions))
+        }
+        result
+    }
+
+    fn list_tools(&self) -> Result<json::Value, (i64, String)> {
+        let mut all = self.tools
+        if let Some(d) = self.dynamic {
+            all.extend((d.list)().map_err(|e| (INTERNAL_ERROR, f"{e}"))?)
+        }
+        Ok(object(#[("tools", json::Value::Array(all.map(|t| object(#[
+            ("name", json::Value::String(t.name))
+            ("description", json::Value::String(t.description))
+            ("inputSchema", t.input_schema)
+        ]))))]))
+    }
+
+    fn call(&self, params: json::Value) -> Result<json::Value, (i64, String)> {
+        let name = json::get(params, "name").and_then(|v| json::as_str(v)).unwrap_or("")
+        let args = json::get(params, "arguments").unwrap_or(json::Value::object())
+        let found = match self.tools.iter().find(|t| t.name == name) {
+            Some(tool) => Some((tool.run)(args))
+            None => self.dynamic.and_then(|d| (d.call)(name, args))
+        }
+        let Some(answer) = found else {
+            return Err((INVALID_PARAMS, f"unknown tool {name}"))
+        }
+        let mut result = object(#[
+            ("content", json::Value::Array(#[object(#[("type", json::Value::String("text")), ("text", json::Value::String(answer.text))])]))
+            ("isError", json::Value::Bool(answer.is_error))
+        ])
+        if let Some(s) = answer.structured {
+            let _ = json::set(&mut result, "structuredContent", s)
+        }
+        Ok(result)
+    }
+
+    fn read(&self, params: json::Value) -> Result<json::Value, (i64, String)> {
+        let uri = json::get(params, "uri").and_then(|v| json::as_str(v)).unwrap_or("")
+        let Some(r) = self.resources.iter().find(|r| r.uri == uri) else {
+            return Err((RESOURCE_NOT_FOUND, f"no resource {uri}"))
+        }
+        Ok(object(#[("contents", json::Value::Array(#[object(#[
+            ("uri", json::Value::String(r.uri))
+            ("mimeType", json::Value::String(r.mime_type))
+            ("text", json::Value::String(r.text))
+        ])]))]))
+    }
+}
+
+fn object(members: Vec<(String, json::Value)>) -> json::Value {
+    let mut out = json::Value::object()
+    for (k, v) in members {
+        json::set(&mut out, k, v)
+    }
+    out
+}
+
+fn failure(id: json::Value, code: i64, message: String) -> json::Value {
+    object(#[
+        ("jsonrpc", json::Value::String("2.0"))
+        ("id", id)
+        ("error", object(#[("code", json::Value::Int(code)), ("message", json::Value::String(message))]))
+    ])
+}
+
+/// The JSON Schema of `T`'s arguments: an object with a property per field,
+/// every field but an `Option` required.
+pub fn schema<T>() -> json::Value {
+    object_schema(typeInfo::<T>())
+}
+
+/// The object schema of `fields`, `(name, type)` pairs as `typeInfo` gives them.
+pub fn object_schema(fields: [(String, String)]) -> json::Value {
+    let mut properties = json::Value::object()
+    let mut required: Vec<json::Value> = #[]
+    for (name, ty) in fields {
+        let optional = inner(ty, "Option").is_some()
+        json::set(&mut properties, name, type_schema(ty))
+        if !optional {
+            required.push(json::Value::String(name))
+        }
+    }
+    object(#[("type", json::Value::String("object")), ("properties", properties), ("required", json::Value::Array(required))])
+}
+
+fn type_schema(ty: String) -> json::Value {
+    let t = ty.trim()
+    if let Some(x) = inner(t, "Option") {
+        return type_schema(x)
+    }
+    if let Some(x) = inner(t, "Vec") {
+        return object(#[("type", json::Value::String("array")), ("items", type_schema(x))])
+    }
+    if t.starts_with("[") && t.ends_with("]") {
+        let body = t.substring(1, t.byte_len() - 1)
+        let item = body.split(";").first().unwrap_or(body)
+        return object(#[("type", json::Value::String("array")), ("items", type_schema(item))])
+    }
+    let kind = match t {
+        "String" | "char" => "string"
+        "bool" => "boolean"
+        "f32" | "f64" => "number"
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" => "integer"
+        _ => ""
+    }
+    if kind == "" { json::Value::object() } else { object(#[("type", json::Value::String(kind))]) }
+}
+
+// The argument of `Name<..>` when `ty` is spelled that way.
+fn inner(ty: String, name: String) -> Option<String> {
+    let t = ty.trim()
+    let rest = t.strip_prefix(name + "<")?
+    rest.strip_suffix(">")
+}
+
+/// The key an `Authorization: Bearer` header carries.
+pub fn bearer(r: http::Request) -> Option<String> {
+    let key = header(r, "Authorization").strip_prefix("Bearer ")?.trim()
+    if key == "" { None } else { Some(key) }
+}
+
+/// MCP over Streamable HTTP. Each request gets the server `server_for` builds
+/// for it, so what a caller may call can depend on who it is; `None` answers
+/// 401. `initialize` issues an `Mcp-Session-Id` that later requests carry, and
+/// `DELETE` with it ends the session.
+pub struct HttpHandler {
+    server_for: Fn(http::Request) -> Option<Server>
+    sessions: MutexCell<Set<String>>
+}
+
+/// The Streamable HTTP handler over `server_for`.
+pub fn http_handler(server_for: Fn(http::Request) -> Option<Server>) -> HttpHandler {
+    HttpHandler { server_for, sessions: MutexCell::new(#{}) }
+}
+
+impl http::Handler for HttpHandler {
+    fn serve(&self, r: http::Request) -> http::Response {
+        if r.method != "POST" && r.method != "DELETE" {
+            return http::Response::text(405, "MCP takes POST").with_header("Allow", "POST, DELETE")
+        }
+        let Some(server) = (self.server_for)(r) else {
+            return http::Response::text(401, "unauthorized").with_header("WWW-Authenticate", "Bearer")
+        }
+        let session = header(r, "Mcp-Session-Id")
+        if r.method == "DELETE" {
+            let mut ended = false
+            self.sessions.update(|mut s| {
+                ended = s.remove(session)
+                s
+            })
+            return if ended { http::Response::text(200, "") } else { http::Response::text(404, "no such session") }
+        }
+        if r.body.byte_len() > MAX_BODY_BYTES {
+            return http::Response::text(413, "request too large")
+        }
+        let Ok(msg) = json::parse(r.body) else {
+            return json_reply(400, failure(json::Value::Null, PARSE_ERROR, "parse error"))
+        }
+        let method = json::get(msg, "method").and_then(|m| json::as_str(m)).unwrap_or("")
+        if method == "initialize" {
+            let Some(reply) = server.reply_to(msg) else {
+                return http::Response::text(202, "")
+            }
+            let Ok(bytes) = rand::bytes(16) else {
+                return http::Response::text(500, "no randomness for a session id")
+            }
+            let id = hex::encode(bytes)
+            self.sessions.update(|mut s| {
+                s.insert(id)
+                s
+            })
+            return json_reply(200, reply).with_header("Mcp-Session-Id", id)
+        }
+        if session == "" {
+            return http::Response::text(400, "Mcp-Session-Id is required after initialize")
+        }
+        if !self.sessions.with(|s| s.contains(session)) {
+            return http::Response::text(404, "no such session")
+        }
+        match server.reply_to(msg) {
+            Some(reply) => json_reply(200, reply)
+            None => http::Response::text(202, "")
+        }
+    }
+}
+
+// The value of the header `name`, matched without regard to case; empty when absent.
+fn header(r: http::Request, name: String) -> String {
+    let wanted = name.to_lowercase()
+    r.headers.iter().find(|(k, _)| k.to_lowercase() == wanted).map(|(_, v)| v).unwrap_or("")
+}
+
+fn json_reply(status: i64, reply: json::Value) -> http::Response {
+    let body = json::encode(reply).unwrap_or("")
+    http::Response::text(status, body).with_header("Content-Type", "application/json")
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        std::{errors, http}
+        std::encoding::json
+        super::{Dynamic, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, RESOURCE_NOT_FOUND, Resource, Server, Tool, ToolResult, http_handler, schema}
+    }
+
+    fn echo(args: json::Value) -> ToolResult {
+        let text = json::get(args, "text").and_then(|v| json::as_str(v)).unwrap_or("")
+        ToolResult { text }
+    }
+
+    fn broken(_args: json::Value) -> ToolResult {
+        ToolResult { text: "it broke", is_error: true }
+    }
+
+    fn server() -> Server {
+        Server {
+            name: "test"
+            version: "1.0.0"
+            tools: #[
+                Tool { name: "echo", description: "Echo text", input_schema: schema::<Echo>(), run: echo }
+                Tool { name: "broken", description: "Always fails", input_schema: json::Value::object(), run: broken }
+            ]
+            resources: #[Resource { uri: "test://card", name: "card", mime_type: "text/markdown", text: "# Card" }]
+        }
+    }
+
+    struct Echo {
+        text: String
+    }
+
+    struct Q {
+        text: String
+        limit: Option<i64>
+        tags: Vec<String>
+        exact: bool
+        weight: f64
+    }
+
+    fn reply(s: Server, message: String) -> Result<json::Value, errors::Error> {
+        let Some(text) = s.handle(message) else {
+            return Err(errors::new(f"no reply to {message}"))
+        }
+        Ok(json::parse(text)?)
+    }
+
+    fn at(v: json::Value, pointer: String) -> json::Value {
+        json::pointer(v, pointer).unwrap_or(json::Value::Null)
+    }
+
+    fn text_at(v: json::Value, pointer: String) -> String {
+        json::as_str(at(v, pointer)).unwrap_or("")
+    }
+
+    #[test]
+    fn initialize_picks_a_known_version_and_falls_back_to_the_newest() -> Result<(), errors::Error> {
+        let known = reply(server(), """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}""")?
+        assert_eq(text_at(known, "/result/protocolVersion"), "2025-03-26")
+        assert_eq(text_at(known, "/result/serverInfo/name"), "test")
+        assert(json::pointer(known, "/result/capabilities/tools").is_some())
+        assert(json::pointer(known, "/result/capabilities/resources").is_some())
+        let unknown = reply(server(), """{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}""")?
+        assert_eq(text_at(unknown, "/result/protocolVersion"), "2025-06-18")
+        assert_eq(json::as_i64(at(unknown, "/id")), Some(2))
+        Ok(())
+    }
+
+    #[test]
+    fn tools_list_and_call_round_trip() -> Result<(), errors::Error> {
+        let list = reply(server(), """{"jsonrpc":"2.0","id":"a","method":"tools/list"}""")?
+        assert_eq(text_at(list, "/result/tools/0/name"), "echo")
+        assert_eq(text_at(list, "/result/tools/0/description"), "Echo text")
+        assert_eq(text_at(list, "/result/tools/0/inputSchema/type"), "object")
+        assert_eq(text_at(list, "/id"), "a")
+        let call = reply(server(), """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}""")?
+        assert_eq(text_at(call, "/result/content/0/type"), "text")
+        assert_eq(text_at(call, "/result/content/0/text"), "hi")
+        assert_eq(json::as_bool(at(call, "/result/isError")), Some(false))
+        Ok(())
+    }
+
+    #[test]
+    fn a_failing_tool_is_a_result_not_an_error() -> Result<(), errors::Error> {
+        let call = reply(server(), """{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"broken"}}""")?
+        assert_eq(json::as_bool(at(call, "/result/isError")), Some(true))
+        assert_eq(text_at(call, "/result/content/0/text"), "it broke")
+        assert(json::get(call, "error").is_none())
+        let missing = reply(server(), """{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nope"}}""")?
+        assert_eq(json::as_i64(at(missing, "/error/code")), Some(INVALID_PARAMS))
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_method_and_bad_json_are_json_rpc_errors() -> Result<(), errors::Error> {
+        let unknown = reply(server(), """{"jsonrpc":"2.0","id":6,"method":"sing"}""")?
+        assert_eq(json::as_i64(at(unknown, "/error/code")), Some(METHOD_NOT_FOUND))
+        assert_eq(json::as_i64(at(unknown, "/id")), Some(6))
+        let bad = reply(server(), "{not json")?
+        assert_eq(json::as_i64(at(bad, "/error/code")), Some(PARSE_ERROR))
+        assert(json::is_null(at(bad, "/id")))
+        let invalid = reply(server(), """{"id":7,"method":"ping"}""")?
+        assert_eq(json::as_i64(at(invalid, "/error/code")), Some(INVALID_REQUEST))
+        assert_eq(text_at(invalid, "/jsonrpc"), "2.0")
+        Ok(())
+    }
+
+    #[test]
+    fn a_notification_gets_no_reply() {
+        assert(server().handle("""{"jsonrpc":"2.0","method":"notifications/initialized"}""").is_none())
+        let pong = server().handle("""{"jsonrpc":"2.0","id":8,"method":"ping"}""")
+        assert(pong.is_some_and(|t| t.contains("\"result\":{}")), "ping answers an empty result")
+    }
+
+    #[test]
+    fn resources_list_and_read() -> Result<(), errors::Error> {
+        let list = reply(server(), """{"jsonrpc":"2.0","id":9,"method":"resources/list"}""")?
+        assert_eq(text_at(list, "/result/resources/0/uri"), "test://card")
+        assert_eq(text_at(list, "/result/resources/0/mimeType"), "text/markdown")
+        let read = reply(server(), """{"jsonrpc":"2.0","id":10,"method":"resources/read","params":{"uri":"test://card"}}""")?
+        assert_eq(text_at(read, "/result/contents/0/text"), "# Card")
+        let missing = reply(server(), """{"jsonrpc":"2.0","id":11,"method":"resources/read","params":{"uri":"test://none"}}""")?
+        assert_eq(json::as_i64(at(missing, "/error/code")), Some(RESOURCE_NOT_FOUND))
+        Ok(())
+    }
+
+    #[test]
+    fn schema_of_a_struct() -> Result<(), errors::Error> {
+        let s = schema::<Q>()
+        assert_eq(text_at(s, "/type"), "object")
+        assert_eq(text_at(s, "/properties/text/type"), "string")
+        assert_eq(text_at(s, "/properties/limit/type"), "integer")
+        assert_eq(text_at(s, "/properties/tags/type"), "array")
+        assert_eq(text_at(s, "/properties/tags/items/type"), "string")
+        assert_eq(text_at(s, "/properties/exact/type"), "boolean")
+        assert_eq(text_at(s, "/properties/weight/type"), "number")
+        assert_eq(json::encode(at(s, "/required"))?, """["text","tags","exact","weight"]""")
+        Ok(())
+    }
+
+    fn listed() -> Result<Vec<Tool>, errors::Error> {
+        Ok(#[Tool { name: "late", description: "Learned at the request", input_schema: json::Value::object(), run: echo }])
+    }
+
+    fn broken_list() -> Result<Vec<Tool>, errors::Error> {
+        Err(errors::new("error[GT0001]: type mismatch in src/main.gos"))
+    }
+
+    fn late_call(name: String, args: json::Value) -> Option<ToolResult> {
+        if name == "late" { Some(echo(args)) } else { None }
+    }
+
+    #[test]
+    fn dynamic_tools_are_listed_and_called_at_each_request() -> Result<(), errors::Error> {
+        let mut s = server()
+        s.dynamic = Some(Dynamic { list: listed, call: late_call })
+        let list = reply(s, """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""")?
+        assert_eq(text_at(list, "/result/tools/0/name"), "echo")
+        assert_eq(text_at(list, "/result/tools/2/name"), "late")
+        let call = reply(s, """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"late","arguments":{"text":"now"}}}""")?
+        assert_eq(text_at(call, "/result/content/0/text"), "now")
+        let missing = reply(s, """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"gone"}}""")?
+        assert_eq(json::as_i64(at(missing, "/error/code")), Some(INVALID_PARAMS))
+        let mut failing = server()
+        failing.dynamic = Some(Dynamic { list: broken_list, call: late_call })
+        let refused = reply(failing, """{"jsonrpc":"2.0","id":4,"method":"tools/list"}""")?
+        assert_eq(json::as_i64(at(refused, "/error/code")), Some(INTERNAL_ERROR))
+        assert(text_at(refused, "/error/message").contains("GT0001"))
+        Ok(())
+    }
+
+    fn post(body: String, session: String = "") -> http::Request {
+        let mut headers = #[("Content-Type", "application/json")]
+        if session != "" { headers.push(("Mcp-Session-Id", session)) }
+        http::Request { method: "POST", path: "/mcp", headers, body }
+    }
+
+    #[test]
+    fn http_needs_post_a_server_and_a_session() -> Result<(), errors::Error> {
+        let open = http_handler(|_r| Some(server()))
+        let closed = http_handler(|_r| None)
+        assert_eq(open.serve(http::Request { method: "GET", path: "/mcp" }).status, 405)
+        assert_eq(closed.serve(post("""{"jsonrpc":"2.0","id":1,"method":"ping"}""")).status, 401)
+
+        let init = open.serve(post("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"""))
+        assert_eq(init.status, 200)
+        let Some((_, session)) = init.headers.iter().find(|(k, _)| k.to_lowercase() == "mcp-session-id") else {
+            return Err(errors::new("initialize issued no session"))
+        }
+        assert_eq(session.len(), 32)
+
+        let list = open.serve(post("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""", session: session))
+        assert_eq(list.status, 200)
+        assert_eq(text_at(json::parse(list.body)?, "/result/tools/0/name"), "echo")
+        assert_eq(open.serve(post("""{"jsonrpc":"2.0","id":3,"method":"tools/list"}""", session: "0123")).status, 404)
+        assert_eq(open.serve(post("""{"jsonrpc":"2.0","id":4,"method":"tools/list"}""")).status, 400)
+        assert_eq(open.serve(post("""{"jsonrpc":"2.0","method":"notifications/initialized"}""", session: session)).status, 202)
+
+        let mut big = post("""{"jsonrpc":"2.0","id":5,"method":"ping"}""", session: session)
+        big.body = " ".repeat(1_048_577)
+        assert_eq(open.serve(big).status, 413)
+
+        let mut end = post("", session: session)
+        end.method = "DELETE"
+        assert_eq(open.serve(end).status, 200)
+        assert_eq(open.serve(post("""{"jsonrpc":"2.0","id":6,"method":"ping"}""", session: session)).status, 404)
+        Ok(())
+    }
+}

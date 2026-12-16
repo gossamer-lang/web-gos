@@ -1,0 +1,245 @@
+// Serving a site in several languages: which of them a browser asks for, one
+// typed catalog of messages per language, and dates written as each language
+// writes them.
+//
+//     use web::i18n
+//
+//     struct Messages { nav_home: String  empty: String }
+//
+//     let catalogs = i18n::load::<Messages>("locales", "en")?
+//     let locale = i18n::negotiate(accept_language, catalogs.locales()).unwrap_or("en")
+//     let t = catalogs.get(locale)
+//     println(t.nav_home)
+//
+// A catalog is a TOML file named for its language (`locales/de.toml`) that
+// decodes into one struct, so a language missing a message fails when the
+// site starts and not when a page shows it.
+use {std::{errors, fs, path, time}, std::encoding::toml}
+
+/// The language of `supported` that an `Accept-Language` header asks for
+/// first, spelled as `supported` spells it. `None` when it names none of them.
+///
+/// Languages are tried by their `q` weight, then in the header's order.
+/// `pt-BR` matches `pt-BR`, then `pt`, then another `pt-` language; `*`
+/// matches the first one no other part of the header names.
+pub fn negotiate(header: String, supported: Vec<String>) -> Option<String> {
+    let asked = weighted(header)
+    let refused = asked.filter(|a| a.weight <= 0.0).map(|a| a.tag)
+    let mut wanted = asked.filter(|a| a.weight > 0.0)
+    wanted.sort_by(|a, b| b.weight.total_cmp(a.weight))
+    for want in wanted {
+        if want.tag == "*" {
+            let open = supported.filter(|s| !refused.contains(s.to_lowercase()) && !asked.any(|a| a.tag == s.to_lowercase()))
+            if let Some(first) = open.first() { return Some(first) }
+            continue
+        }
+        if let Some(found) = matching(want.tag, supported) && !refused.contains(found.to_lowercase()) {
+            return Some(found)
+        }
+    }
+    None
+}
+
+// One language of the header, lowercase, with its weight.
+struct Asked {
+    tag: String
+    weight: f64
+}
+
+fn weighted(header: String) -> Vec<Asked> {
+    let mut out: Vec<Asked> = #[]
+    for part in header.split(",") {
+        let pieces = part.split(";")
+        let tag = pieces[0].trim().to_lowercase()
+        if tag == "" { continue }
+        let mut weight = 1.0
+        for piece in pieces[1..pieces.len()] {
+            if let Some((name, value)) = piece.split_once("=") && name.trim().to_lowercase() == "q" {
+                weight = value.trim().to_f64().filter(|q| q >= 0.0 && q <= 1.0).unwrap_or(0.0)
+            }
+        }
+        out.push(Asked { tag, weight })
+    }
+    out
+}
+
+fn matching(tag: String, supported: Vec<String>) -> Option<String> {
+    let primary = primary_of(tag)
+    supported.iter().find(|s| s.to_lowercase() == tag)
+        .or_else(|| supported.iter().find(|s| s.to_lowercase() == primary))
+        .or_else(|| supported.iter().find(|s| primary_of(s.to_lowercase()) == primary))
+}
+
+// The language of a tag without its region or script: `pt` of `pt-BR`.
+fn primary_of(tag: String) -> String {
+    tag.split("-")[0]
+}
+
+/// One catalog of messages per language, each decoded into an `M`.
+pub struct Catalogs<M> {
+    /// The languages in the order they were added, each with its messages.
+    entries: Vec<(String, M)>
+    fallback: String
+
+    /// The languages there is a catalog for, the fallback first.
+    pub fn locales(&self) -> Vec<String> {
+        let mut out = #[self.fallback]
+        for (locale, _) in self.entries {
+            if locale != self.fallback { out.push(locale) }
+        }
+        out
+    }
+
+    /// The messages in `locale`, or in the fallback language when there is no
+    /// catalog for it.
+    pub fn get(&self, locale: String) -> M {
+        for entry in self.entries {
+            if entry.0 == locale { return entry.1 }
+        }
+        for entry in self.entries {
+            if entry.0 == self.fallback { return entry.1 }
+        }
+        panic("i18n: the fallback catalog is always present")
+    }
+}
+
+/// The catalogs whose TOML texts are `texts`, each with its language.
+/// `fallback` names the language used when no other fits, and must be one of
+/// them. A text that does not decode into `M`, as when a message is missing,
+/// is an error naming the language.
+pub fn catalogs<M>(texts: Vec<(String, String)>, fallback: String) -> Result<Catalogs<M>, errors::Error> {
+    let mut entries: Vec<(String, M)> = #[]
+    for (locale, text) in texts {
+        entries.push((locale, toml::decode::<M>(text).map_err(|e| errors::wrap(e, f"i18n: the catalog for {locale}"))?))
+    }
+    if !texts.any(|(locale, _)| locale == fallback) {
+        return Err(errors::new(f"i18n: there is no catalog for the fallback language {fallback}"))
+    }
+    Ok(Catalogs { entries, fallback })
+}
+
+/// The catalogs in the folder `dir`, one `<language>.toml` each.
+pub fn load<M>(dir: String, fallback: String) -> Result<Catalogs<M>, errors::Error> {
+    catalogs::<M>(read_texts(dir)?, fallback)
+}
+
+/// Each `<language>.toml` in the folder `dir` as its language and its text,
+/// sorted by language.
+pub fn read_texts(dir: String) -> Result<Vec<(String, String)>, errors::Error> {
+    let mut texts: Vec<(String, String)> = #[]
+    for entry in fs::read_dir(dir).map_err(|e| errors::wrap(e, f"i18n: reading {dir}"))? {
+        if entry.is_file && let Some(locale) = entry.name.strip_suffix(".toml") {
+            texts.push((locale, fs::read_to_string(path::join(dir, entry.name))?))
+        }
+    }
+    texts.sort_by_key(|t| t.0)
+    Ok(texts)
+}
+
+/// The languages `month_names` and `long_date` know; any other is written in
+/// English.
+pub const DATE_LANGUAGES: [String; 7] = ["en", "de", "es", "fr", "it", "nl", "pt"]
+
+/// The twelve month names in the language of `locale`, January first.
+pub fn month_names(locale: String) -> [String; 12] {
+    match primary_of(locale.to_lowercase()) {
+        "de" => ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"]
+        "es" => ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+        "fr" => ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
+        "it" => ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"]
+        "nl" => ["januari", "februari", "maart", "april", "mei", "juni", "juli", "augustus", "september", "oktober", "november", "december"]
+        "pt" => ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]
+        _ => ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    }
+}
+
+/// The date of `day` written out in the language of `locale`:
+/// `March 5, 2024`, `5. März 2024`, `5 de marzo de 2024`. English outside the
+/// United States puts the day first.
+pub fn long_date(day: time::CivilTime, locale: String) -> String {
+    let month = month_names(locale)[day.month - 1]
+    let tag = locale.to_lowercase()
+    match primary_of(tag) {
+        "de" => f"{day.day}. {month} {day.year}"
+        "es" | "pt" => f"{day.day} de {month} de {day.year}"
+        "fr" => if day.day == 1 { f"1er {month} {day.year}" } else { f"{day.day} {month} {day.year}" }
+        "it" | "nl" => f"{day.day} {month} {day.year}"
+        _ => if tag.starts_with("en-") && tag != "en-us" { f"{day.day} {month} {day.year}" } else { f"{month} {day.day}, {day.year}" }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        std::{errors, fs, path, time}
+        super::{catalogs, load, long_date, month_names, negotiate}
+    }
+
+    struct Messages {
+        hello: String
+        bye: String
+    }
+
+    #[test]
+    fn the_heaviest_language_the_site_has_wins() {
+        let site = #["en", "de", "pt-BR"]
+        assert_eq(negotiate("de", site), Some("de"))
+        assert_eq(negotiate("fr, de;q=0.5, en;q=0.8", site), Some("en"))
+        assert_eq(negotiate("de-AT, en;q=0.9", site), Some("de"), "a region falls back to its language")
+        assert_eq(negotiate("pt", site), Some("pt-BR"), "a language finds a region of it")
+        assert_eq(negotiate("PT-br", site), Some("pt-BR"), "case does not matter")
+        assert_eq(negotiate("fr", site), None)
+        assert_eq(negotiate("", site), None)
+    }
+
+    #[test]
+    fn a_zero_weight_refuses_a_language_and_a_star_takes_the_first_left() {
+        let site = #["en", "de"]
+        assert_eq(negotiate("en;q=0, *", site), Some("de"))
+        assert_eq(negotiate("fr, *;q=0.1", site), Some("en"))
+        assert_eq(negotiate("de;q=nonsense", site), None, "a weight that is no number counts as none")
+    }
+
+    #[test]
+    fn a_missing_locale_gets_the_fallback_and_locales_lists_it_first() -> Result<(), errors::Error> {
+        let c = catalogs::<Messages>(#[("de", "hello = \"Hallo\"\nbye = \"Tschüss\""), ("en", "hello = \"Hello\"\nbye = \"Bye\"")], "en")?
+        assert_eq(c.get("de").hello, "Hallo")
+        assert_eq(c.get("fr").hello, "Hello")
+        assert_eq(c.locales(), #["en", "de"])
+        Ok(())
+    }
+
+    #[test]
+    fn a_catalog_missing_a_message_fails_naming_its_language() {
+        match catalogs::<Messages>(#[("en", "hello = \"Hello\"\nbye = \"Bye\""), ("de", "hello = \"Hallo\"")], "en") {
+            Ok(_) => assert(false, "a catalog without `bye` is refused")
+            Err(e) => assert(f"{e}".contains("de") && f"{e}".contains("bye"), f"{e}")
+        }
+        assert(catalogs::<Messages>(#[], "en").is_err(), "the fallback has to exist")
+    }
+
+    #[test]
+    fn a_folder_of_toml_files_loads_by_file_name() -> Result<(), errors::Error> {
+        let dir = fs::TempDir::new("i18n")?
+        fs::write(path::join(dir.path(), "en.toml"), "hello = \"Hello\"\nbye = \"Bye\"".bytes())?
+        fs::write(path::join(dir.path(), "it.toml"), "hello = \"Ciao\"\nbye = \"Addio\"".bytes())?
+        fs::write(path::join(dir.path(), "notes.txt"), "not a catalog".bytes())?
+        let c = load::<Messages>(dir.path(), "en")?
+        assert_eq(c.locales(), #["en", "it"])
+        assert_eq(c.get("it").bye, "Addio")
+        Ok(())
+    }
+
+    #[test]
+    fn dates_read_as_each_language_writes_them() {
+        let day = time::CivilTime { year: 2024, month: 3, day: 5, hour: 0, minute: 0, second: 0 }
+        assert_eq(long_date(day, "en"), "March 5, 2024")
+        assert_eq(long_date(day, "en-GB"), "5 March 2024")
+        assert_eq(long_date(day, "de-CH"), "5. März 2024")
+        assert_eq(long_date(day, "fr"), "5 mars 2024")
+        assert_eq(long_date(day, "es"), "5 de marzo de 2024")
+        assert_eq(long_date(day, "xx"), "March 5, 2024", "an unknown language is written in English")
+        assert_eq(long_date(time::CivilTime { year: 2024, month: 8, day: 1, hour: 0, minute: 0, second: 0 }, "fr"), "1er août 2024")
+        assert_eq(month_names("nl")[2], "maart")
+    }
+}

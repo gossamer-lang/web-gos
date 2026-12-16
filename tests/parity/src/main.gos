@@ -1,0 +1,219 @@
+// The surface of `web` on every tier: JWT, sessions, CSRF, validation,
+// request tracing, and an HTTP/3 round trip. Tokens and ids that are random
+// per run are reported by shape, never by value.
+use {
+    std::crypto::x509
+    std::errors
+    std::fs
+    std::http
+    std::time
+    trace
+    web::{base64url, csrf, feed, h3, i18n, jwt, markdown, media, session, tracing, validate}
+}
+
+fn request(method: String, path: String, headers: Vec<(String, String)>, body: String) -> http::Request {
+    http::Request { method, path, query: "", query_pairs: #[], headers, body, raw_body: body.bytes(), peer_addr: "" }
+}
+
+fn cookie_pair(response: http::Response) -> String {
+    let mut pair = ""
+    for (name, value) in response.headers {
+        if name.to_lowercase() == "set-cookie" {
+            pair = match value.split_once(";") {
+                Some((head, _)) => head
+                None => value
+            }
+        }
+    }
+    pair
+}
+
+fn jwt_section() {
+    let key = "secret".bytes()
+    let claims = "{\"iss\":\"acme\",\"sub\":\"user-1\"}"
+    match jwt::sign_hs("HS256", claims, key) {
+        Ok(token) => {
+            println(f"hs256 token {token}")
+            println(f"hs256 claims {jwt::verify_hs(token, "HS256", key, 0):?}")
+            println(f"verify with issuer {jwt::verify(token, "HS256", "secret", 0, "acme", ""):?}")
+            println(f"wrong issuer {jwt::verify(token, "HS256", "secret", 0, "other", "").is_err()}")
+            println(f"header {jwt::header(token):?}")
+            println(f"as HS384 {jwt::verify_hs(token, "HS384", key, 0).is_err()}")
+        }
+        Err(e) => println(f"hs256 sign: {e}")
+    }
+    let ed_sk = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIMGzpz4MfnWb0FMmthtTT6IvBH4n4ti0EFayz8iMovlD\n-----END PRIVATE KEY-----\n"
+    let ed_pk = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAsuvIaeV3DijvbULaAq61hm4Ck1ojibsg77DHehjqlAo=\n-----END PUBLIC KEY-----\n"
+    match jwt::sign_eddsa(claims, ed_sk) {
+        Ok(token) => println(f"eddsa token {token}\neddsa claims {jwt::verify_eddsa(token, ed_pk, 0):?}")
+        Err(e) => println(f"eddsa sign: {e}")
+    }
+    println(f"none alg {jwt::verify("eyJhbGciOiJub25lIn0.e30.", "HS256", "secret", 0, "", "").is_err()}")
+}
+
+fn session_section() {
+    let key = #[1u8, 2, 3, 4, 5, 6, 7, 8]
+    let signed = session::sign("{\"user\":\"ada\"}", key)
+    println(f"signed {signed} -> {session::verify(signed, key):?}")
+    println(f"wrong key {session::verify(signed, #[9u8, 9, 9]).is_err()}, tampered {session::verify(signed + "x", key).is_err()}")
+    let aead_key: Vec<u8> = (1..33).map(|i| i as% u8).collect()
+    for store in #[session::signed(key), session::encrypted(aead_key)] {
+        let saved = session::save(store, http::Response::text(200, ""), "{\"role\":\"admin\"}")
+        match saved {
+            Ok(response) => {
+                let incoming = request("GET", "/", #[("Cookie", cookie_pair(response))], "")
+                println(f"encrypted {store.encrypted}: {session::load(store, incoming):?}")
+            }
+            Err(e) => println(f"save: {e}")
+        }
+    }
+    let empty = request("GET", "/", #[], "")
+    println(f"no cookie {session::load(session::signed(key), empty):?}")
+    let updated = session::with_session(session::signed(key), empty, http::Response::text(200, ""), |current| current + "+1")
+    println(f"with_session sets a cookie {updated.is_ok_and(|r| cookie_pair(r).starts_with("gos_session="))}")
+    println(f"bad aes key {session::save(session::encrypted(key), http::Response::text(200, ""), "x").is_err()}")
+}
+
+fn csrf_section() -> Result<(), errors::Error> {
+    let key: Vec<u8> = (1..33).map(|i| i as% u8).collect()
+    let token = csrf::issue_token(key)?
+    println(f"token shape {token.split(".").len()} parts")
+    let other: Vec<u8> = (1..33).map(|i| (33 - i) as% u8).collect()
+    println(f"self {csrf::verify_token(token, token, key).is_ok()}, wrong key {csrf::verify_token(token, token, other).is_err()}")
+    println(f"weak key {csrf::verify_token(token, token, #[1u8, 2]):?}")
+    println(f"mismatch {csrf::verify_token(csrf::issue_token(key)?, csrf::issue_token(key)?, key):?}")
+    let config = csrf::config(key)
+    let cookie = f"gos_csrf={token}"
+    let good = request("POST", "/transfer", #[("Host", "bank.test"), ("Origin", "https://bank.test"), ("Cookie", cookie), ("X-CSRF-Token", token)], "")
+    println(f"same origin {csrf::check(good, csrf::RouteAuth::CookieSession, config):?}")
+    let foreign = request("POST", "/transfer", #[("Host", "bank.test"), ("Origin", "https://evil.test"), ("Cookie", cookie), ("X-CSRF-Token", token)], "")
+    println(f"foreign origin {csrf::check(foreign, csrf::RouteAuth::CookieSession, config):?}")
+    println(f"bearer only {csrf::check(foreign, csrf::RouteAuth::BearerOnly, config):?}")
+    let form = request("POST", "/transfer", #[("Host", "bank.test"), ("Referer", "https://bank.test/form"), ("Cookie", cookie), ("Content-Type", "application/x-www-form-urlencoded")], f"_csrf={token}&amount=5")
+    println(f"form field {csrf::extract_token(form, config) == Some(token)} {csrf::check(form, csrf::RouteAuth::CookieSession, config):?}")
+    let get = request("GET", "/", #[], "")
+    println(f"safe method {csrf::check(get, csrf::RouteAuth::CookieSession, config):?}")
+    let attached = csrf::attach_cookie(http::Response::text(200, ""), token, config)
+    println(f"cookie attributes {attached.headers[0].1.contains("; Path=/; Max-Age=86400; Secure; SameSite=Lax")}")
+    Ok(())
+}
+
+struct Signup {
+    name: String
+    age: i64
+}
+
+impl validate::Validate for Signup {
+    fn validate(&self) -> Result<(), validate::Errors> {
+        let mut errors = validate::Errors::new()
+        if self.name == "" {
+            errors.add("name", validate::FieldError::new("name", "must not be empty", "required"))
+        }
+        if self.name.len() < 3 {
+            errors.add("name", validate::FieldError::new("name", "too short", "length"))
+        }
+        if self.age < 0 {
+            errors.add("age", validate::FieldError::new("age", "must be >= 0", "range"))
+        }
+        errors.into_result()
+    }
+}
+
+fn validate_section() {
+    match (Signup { name: "", age: -1 }).validate() {
+        Ok(_) => println("bad signup passed")
+        Err(errors) => {
+            println(f"len {errors.len()}, name {errors.count("name")}, missing {errors.count("missing")}")
+            println(f"get name: {errors.get("name")}")
+            println(f"collect: {errors.collect()}")
+            println(f"fields {errors.fields()}, first code {errors.of("name")[0].code}")
+            let mut outer = validate::Errors::new()
+            outer.merge_with_prefix("signup", errors)
+            println(f"nested: {outer.collect()}")
+        }
+    }
+    println(f"good signup {(Signup { name: "ada", age: 36 }).validate().is_ok()}")
+    println(f"base64url {base64url::encode(#[251u8, 255, 191])} {base64url::decode("-_-_").is_ok()} {base64url::decode("a+b").is_err()}")
+}
+
+fn tracing_section() {
+    let tracer = trace::Tracer::new()
+    let handler = tracing::traced(tracer, |r: http::Request| {
+        if r.path == "/boom" { return Err(errors::new("boom")) }
+        Ok(http::Response::text(if r.path == "/fail" { 503 } else { 200 }, "ok"))
+    })
+    let parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let ok = handler(request("GET", "/orders", #[("traceparent", parent)], ""))
+    println(f"traceparent sent back {ok.is_ok_and(|r| r.headers.any(|(k, v)| k == "traceparent" && v.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-")))}")
+    let _ = handler(request("POST", "/fail", #[], ""))
+    println(f"handler error kept {handler(request("GET", "/boom", #[], "")).is_err()}")
+    let spans = tracer.ended_spans()
+    println(f"spans {spans.len()}: {spans.map(|s| s.name)}")
+    println(f"child of caller {spans[0].parent.is_some_and(|p| p.span_id.to_hex() == "00f067aa0ba902b7")}")
+    println(f"status codes {spans.map(|s| s.to_otlp_json().contains("\"code\":2"))}")
+}
+
+fn h3_section() -> Result<(), errors::Error> {
+    let cert, key = x509::self_signed("localhost", #["localhost"])?
+    let dir = fs::TempDir::new("web-parity")?
+    let cert_path = dir.path() + "/cert.pem"
+    let key_path = dir.path() + "/key.pem"
+    fs::write(cert_path, cert.bytes())?
+    fs::write(key_path, key.bytes())?
+    println(f"missing cert {h3::listen("127.0.0.1:0", dir.path() + "/none.pem", key_path).is_err()}")
+    let server = h3::listen("127.0.0.1:0", cert_path, key_path)?
+    let port = server.addr()?.rsplit_once(":").map(|(_, p)| p).unwrap_or("0")
+    cohort {
+        let serving = spawn(|| server.serve(|r: http::Request| {
+            let body = f"{r.method} {r.path} {r.query} [{r.body}]"
+            Ok(http::Response::text(200, body).with_header("x-served-by", "h3"))
+        }))
+        let client = h3::Client::insecure()?
+        let got = client.get(f"https://localhost:{port}/hello?x=1")?
+        println(f"get {got.status} {got.text} {got.header("X-Served-By").unwrap_or("-")} {got.header("content-type").unwrap_or("-")}")
+        let posted = client.post(f"https://localhost:{port}/echo", "payload".bytes())?
+        println(f"post {posted.status} {posted.text}")
+        client.close()
+        server.close()
+        println(f"server stopped {serving.join().is_ok()}")
+    }?
+    // A server nobody serves never answers, so the request ends at the
+    // client's deadline.
+    let silent = h3::listen("127.0.0.1:0", cert_path, key_path)?
+    let silent_port = silent.addr()?.rsplit_once(":").map(|(_, p)| p).unwrap_or("0")
+    let impatient = h3::Client::insecure(timeout_ms: 300)?
+    match impatient.get(f"https://127.0.0.1:{silent_port}/never") {
+        Ok(r) => println(f"unanswered request got {r.status}")
+        Err(e) => println(f"unanswered request timed out {e.message().contains("took longer than 300 ms")}")
+    }
+    println(f"zero timeout refused {h3::Client::insecure(timeout_ms: 0).is_err()}")
+    impatient.close()
+    silent.close()
+    Ok(())
+}
+
+struct Messages {
+    hello: String
+}
+
+fn content_section() -> Result<(), errors::Error> {
+    let catalogs = i18n::catalogs::<Messages>(#[("en", "hello = \"Hello\""), ("de", "hello = \"Grüß dich\"")], "en")?
+    let locale = i18n::negotiate("fr, de-AT;q=0.8, en;q=0.5", catalogs.locales()).unwrap_or("none")
+    println(f"locale {locale}: {catalogs.get(locale).hello}, {i18n::long_date(time::Time::from_unix(1_709_596_800).civil()?, locale)}")
+    println(f"sniffed {media::sniff("GIF89a..".bytes()):?} {media::sniff("<svg>".bytes()):?}")
+    println(f"ranges {media::parse_range("bytes=5-", 10):?} {media::parse_range("bytes=-3", 10):?} {media::parse_range("bytes=10-", 10):?}")
+    let post = feed::Entry { title: "A & B", url: "https://e.com/1", updated: time::Time::from_unix(1_709_596_800), html: "<p>x</p>" }
+    print(feed::atom(feed::Feed { title: "T", url: "https://e.com/", self_url: "https://e.com/f", author: "Ada", entries: #[post] })?)
+    print(markdown::render("# Über *uns*\n\n- [x] `a` [b](javascript:x)\n- <i>\n\n| n |\n|--:|\n| 1 |\n"))
+    Ok(())
+}
+
+fn main() {
+    jwt_section()
+    session_section()
+    if let Err(e) = csrf_section() { println(f"csrf: {e}") }
+    validate_section()
+    tracing_section()
+    if let Err(e) = content_section() { println(f"content: {e}") }
+    if let Err(e) = h3_section() { println(f"h3: {e}") }
+}

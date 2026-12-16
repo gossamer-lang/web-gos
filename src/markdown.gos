@@ -1,0 +1,1341 @@
+// Markdown to HTML that is safe to put in a page whoever wrote the text.
+//
+//     use web::markdown
+//
+//     let html = markdown::render("# Hello\n\nSome *text* and a [link](/about).")
+//
+// It reads headings, paragraphs, line breaks, emphasis, code, links (inline or
+// by reference), images, block quotes, nested and numbered lists, task lists, rules and tables, as
+// CommonMark and GitHub write them. HTML in the text is shown as text, and a
+// link keeps its address only when it is relative or uses `http`, `https`,
+// `mailto` or `tel`, so nothing in the text can run as script.
+//
+// Blocks and inline text are each read in one pass, with what is open kept on
+// a stack, so the time a text takes grows with its length however it nests.
+
+use std::html
+
+// The schemes a link's address may have.
+const SCHEMES: [String; 4] = ["http", "https", "mailto", "tel"]
+
+/// `text` as HTML.
+pub fn render(text: String) -> String {
+    let clean = text.replace("\u{0}", "\u{FFFD}").replace("\r\n", "\n")
+    let mut reader = Reader {}
+    for line in clean.strip_suffix("\n").unwrap_or(clean).split("\n") { reader.read(line_of(line)) }
+    reader.close_to(0)
+    html_of(reader.blocks, reader.lists, reader.references)
+}
+
+// A piece of the document, in order. What nests has an opening and a closing
+// piece.
+enum Block {
+    QuoteOpen
+    QuoteClose
+    // The list at this place in `Reader::lists`.
+    ListOpen(i64)
+    ListClose(i64)
+    ItemOpen
+    ItemClose
+    Paragraph(String)
+    Heading(i64, String)
+    // Each column's alignment, then the rows' cells, the head's first.
+    Table(Vec<String>, Vec<Vec<String>>)
+    Html(String)
+}
+
+// Where a link by reference goes: `[label]: address "title"`.
+struct Reference {
+    url: String
+    title: String
+}
+
+struct List {
+    mark: u8
+    start: i64
+    // Whether a blank line separates anything in it, which gives its
+    // paragraphs a `<p>`. Known only once the list has ended.
+    loose: bool = false
+}
+
+// What the line being read may still belong to.
+enum Container {
+    Quote
+    List(i64)
+    // The columns its text is indented by, and whether it has any yet.
+    Item(i64, bool)
+}
+
+enum Leaf {
+    Empty
+    Paragraph(Vec<String>)
+    // Mark, how many open it, the columns before it, and its language.
+    Fence(u8, i64, i64, String)
+    Indented
+    Table(Vec<String>)
+}
+
+struct Line {
+    // The line with the tabs before its first word as spaces, so that a place
+    // there is also a column.
+    text: String
+    written: String
+    // Past the last character that is no space.
+    end: i64
+    // The places from which the rest of the line is a rule: at least
+    // `rule_from` and at most `rule_to`.
+    rule_from: i64
+    rule_to: i64
+
+    fn byte(&self, at: i64) -> u8 { if at < self.end { self.text.byte_at(at) as% u8 } else { b'\n' } }
+
+    // The first place at or after `at` that is no space.
+    fn skip(&self, at: i64) -> i64 {
+        let mut i = at
+        while i < self.end && self.byte(i) == b' ' { i += 1 }
+        i
+    }
+
+    // How many of the byte at `at` are in a row.
+    fn run(&self, at: i64) -> i64 {
+        let mut i = at
+        while i < self.end && self.byte(i) == self.byte(at) { i += 1 }
+        i - at
+    }
+
+    // The line from a column on, with its own tabs, as code keeps them.
+    fn code(&self, column: i64) -> String {
+        if !self.written.contains("\t") { return self.text.substring(column.min(self.text.byte_len()), self.text.byte_len()) }
+        let mut at = 0
+        let mut reached = 0
+        while reached < column && at < self.written.byte_len() {
+            reached = if self.written.byte_at(at) == 9 { reached / 4 * 4 + 4 } else { reached + 1 }
+            at += 1
+        }
+        " ".repeat((reached - column).max(0)) + self.written.substring(at, self.written.byte_len())
+    }
+
+    fn from(&self, at: i64) -> String { if at < self.end { self.text.substring(at, self.end) } else { "" } }
+
+    fn is_rule(&self, at: i64) -> bool { at >= self.rule_from && at <= self.rule_to }
+}
+
+// The line with the tabs among its leading marks and spaces as spaces, four
+// columns to a tab.
+fn untabbed(written: String) -> String {
+    if !written.contains("\t") { return written }
+    let mut out = ""
+    let mut i = 0
+    while i < written.byte_len() {
+        let c = written.byte_at(i) as% u8
+        if c == b'\t' { out += " ".repeat(4 - out.byte_len() % 4) } else if " >-+*_0123456789.)".contains((c as char).to_string()) { out.push(c as char) } else { break }
+        i += 1
+    }
+    out + written.substring(i, written.byte_len())
+}
+
+fn line_of(written: String) -> Line {
+    let text = untabbed(written)
+    let end = text.trim_end_matches(" \t").byte_len()
+    let mut line = Line { text, written, end, rule_from: 0, rule_to: -1 }
+    if end == 0 { return line }
+    let mark = line.byte(end - 1)
+    if mark != b'-' && mark != b'*' && mark != b'_' { return line }
+    let mut marks = 0
+    let mut i = end
+    while i > 0 && (line.byte(i - 1) == mark || line.byte(i - 1) == b' ') {
+        i -= 1
+        if line.byte(i) == mark {
+            marks += 1
+            if marks == 3 { line.rule_to = i }
+        }
+    }
+    line.rule_from = i
+    line
+}
+
+// A list item's mark: what kind it is, the number it starts at, and the place
+// after it.
+struct Marker {
+    mark: u8
+    start: i64
+    after: i64
+}
+
+fn marker_at(line: Line, at: i64) -> Option<Marker> {
+    let c = line.byte(at)
+    if c == b'-' || c == b'*' || c == b'+' {
+        if line.is_rule(at) || (line.byte(at + 1) != b' ' && at + 1 < line.end) { return None }
+        return Some(Marker { mark: c, start: 1, after: at + 1 })
+    }
+    let mut i = at
+    while i < line.end && line.byte(i).is_ascii_digit() { i += 1 }
+    // CommonMark reads a longer number as text.
+    if i == at || i - at > 9 { return None }
+    let mark = line.byte(i)
+    if (mark != b'.' && mark != b')') || (line.byte(i + 1) != b' ' && i + 1 < line.end) { return None }
+    Some(Marker { mark, start: line.text.substring(at, i).to_i64()?, after: i + 1 })
+}
+
+struct Reader {
+    blocks: Vec<Block> = #[]
+    lists: Vec<List> = #[]
+    open: Vec<Container> = #[]
+    // The places of the quotes in `open`.
+    quotes: Vec<i64> = #[]
+    leaf: Leaf = Leaf::Empty
+    // The text of a fence or an indented block.
+    code: String = ""
+    // The table's rows so far.
+    rows: Vec<Vec<String>> = #[]
+    references: Map<String, Reference> = {}
+    // Blank lines since the last line with text, and the place in `open` of
+    // the quote they are in; -1 for none.
+    blanks: i64 = 0
+    blank_in: i64 = -1
+
+    fn read(&mut self, line: Line) {
+        let first = line.skip(0)
+        if first >= line.end {
+            self.read_blank(0)
+            return
+        }
+        let mut at = 0
+        let mut matched = 0
+        let mut quoted = 0
+        while matched < self.open.len() {
+            let text = line.skip(at)
+            match self.open[matched] {
+                Container::Quote => {
+                    if text - at >= 4 || line.byte(text) != b'>' { break }
+                    at = text + 1
+                    if line.byte(at) == b' ' { at += 1 }
+                    quoted += 1
+                    if line.skip(at) >= line.end {
+                        self.read_blank(quoted)
+                        return
+                    }
+                }
+                Container::List(_) => ()
+                Container::Item(width, _) => {
+                    if text - at < width { break }
+                    at += width
+                }
+            }
+            matched += 1
+        }
+        // A list alone holds no text: only its item can.
+        if matched > 0 && let Container::List(_) = self.open[matched - 1] { matched -= 1 }
+        let whole = matched == self.open.len()
+        if whole {
+            match self.leaf {
+                Leaf::Fence(mark, length, indent, _) => {
+                    let text = line.skip(at)
+                    if text - at < 4 && line.byte(text) == mark && line.run(text) >= length && line.skip(text + line.run(text)) >= line.end {
+                        self.close_leaf()
+                    } else {
+                        self.code += line.code((at + indent).min(text)) + "\n"
+                    }
+                    self.blanks = 0
+                    return
+                }
+                Leaf::Indented => if line.skip(at) - at >= 4 {
+                    self.code += "\n".repeat(self.blanks) + line.code(at + 4) + "\n"
+                    self.blanks = 0
+                    return
+                }
+                _ => ()
+            }
+        }
+        let mut opened = false
+        loop {
+            let text = line.skip(at)
+            let goes_on = if let Leaf::Paragraph(_) = self.leaf { !opened } else { false }
+            let in_paragraph = goes_on && whole
+            if text - at >= 4 {
+                if goes_on { break }
+                self.close_to(matched)
+                self.begin()
+                self.leaf = Leaf::Indented
+                self.code = line.code(at + 4) + "\n"
+                return
+            }
+            if line.byte(text) == b'>' {
+                self.close_to(matched)
+                self.begin()
+                self.quotes.push(self.open.len())
+                self.open.push(Container::Quote)
+                self.blocks.push(Block::QuoteOpen)
+                at = text + 1
+                if line.byte(at) == b' ' { at += 1 }
+                if line.skip(at) >= line.end { return }
+                matched = self.open.len()
+                opened = true
+                continue
+            }
+            if in_paragraph && self.underline(line, text) { return }
+            if let Some(heading) = heading_at(line, text) {
+                self.close_to(matched)
+                self.begin()
+                self.blocks.push(heading)
+                return
+            }
+            if line.is_rule(text) {
+                self.close_to(matched)
+                self.begin()
+                self.blocks.push(Block::Html("<hr>\n"))
+                return
+            }
+            if let Some(fence) = fence_at(line, text, at) {
+                self.close_to(matched)
+                self.begin()
+                self.leaf = fence
+                self.code = ""
+                return
+            }
+            let Some(marker) = marker_at(line, text) else { break }
+            let empty = line.skip(marker.after) >= line.end
+            if in_paragraph && (empty || marker.start != 1) { break }
+            self.open_item(matched, marker)
+            let after = line.skip(marker.after)
+            // Code begins one space after the mark, and its own indent follows.
+            let next = if empty || after - marker.after > 4 { marker.after + 1 } else { after }
+            self.open.push(Container::Item(next - at, false))
+            self.blocks.push(Block::ItemOpen)
+            at = next
+            matched = self.open.len()
+            opened = true
+            if empty { return }
+        }
+        self.read_text(line, line.skip(at), matched, whole && !opened, opened)
+    }
+
+    // A line of text: more of the paragraph or the table, or a new paragraph.
+    // A paragraph goes on even where the line leaves out the marks of what it
+    // is in.
+    fn read_text(&mut self, line: Line, at: i64, matched: i64, whole: bool, opened: bool) {
+        let text = line.text.substring(at, line.text.byte_len())
+        match self.leaf {
+            Leaf::Paragraph(_) if !opened => {
+                if whole && self.begins_table(line.from(at)) { return }
+                if let Leaf::Paragraph(lines) = &mut self.leaf { lines.push(text) }
+                return
+            }
+            Leaf::Table(_) if whole => {
+                self.rows.push(cells_of(line.from(at)))
+                return
+            }
+            _ => ()
+        }
+        self.close_to(matched)
+        self.begin()
+        self.leaf = Leaf::Paragraph(#[text])
+    }
+
+    // A blank line inside the first `quoted` quotes. It ends every other quote,
+    // and an item that has nothing yet.
+    fn read_blank(&mut self, quoted: i64) {
+        if quoted < self.quotes.len() { self.close_to(self.quotes[quoted]) }
+        match self.leaf {
+            Leaf::Fence(_, _, _, _) => {
+                self.code += "\n"
+                return
+            }
+            Leaf::Indented => ()
+            _ => self.close_leaf()
+        }
+        if let Some(Container::Item(_, false)) = self.open.last() { self.close_to(self.open.len() - 1) }
+        self.blanks += 1
+        self.blank_in = if quoted > 0 { self.quotes[quoted - 1] } else { -1 }
+    }
+
+    // Closes the leaf and every container past the first `count`.
+    fn close_to(&mut self, count: i64) {
+        self.close_leaf()
+        while self.open.len() > count {
+            match self.open.pop() {
+                Some(Container::Quote) => self.blocks.push(Block::QuoteClose)
+                Some(Container::List(n)) => self.blocks.push(Block::ListClose(n))
+                _ => self.blocks.push(Block::ItemClose)
+            }
+        }
+        while self.quotes.last().is_some_and(|at| at >= count) { let _ = self.quotes.pop() }
+    }
+
+    fn close_leaf(&mut self) {
+        match self.leaf {
+            Leaf::Empty => return
+            Leaf::Paragraph(lines) => {
+                let text = self.take_references(lines.join("\n"))
+                if text != "" { self.blocks.push(Block::Paragraph(text)) }
+            }
+            Leaf::Fence(_, _, _, language) => {
+                let class = if language == "" { "" } else { f" class=\"language-{escape(language)}\"" }
+                self.blocks.push(Block::Html(f"<pre><code{class}>{escape(self.code)}</code></pre>\n"))
+            }
+            Leaf::Indented => self.blocks.push(Block::Html(f"<pre><code>{escape(self.code)}</code></pre>\n"))
+            Leaf::Table(columns) => self.blocks.push(Block::Table(columns, self.rows))
+        }
+        self.leaf = Leaf::Empty
+    }
+
+    // Gets ready for a new block where the containers now end. A blank line
+    // before it makes the list it is in a loose one.
+    fn begin(&mut self) {
+        let last = self.open.len() - 1
+        if last >= 0 && let Container::Item(width, filled) = self.open[last] {
+            if filled { self.loosen(last - 1) }
+            if !filled { self.open[last] = Container::Item(width, true) }
+        }
+        self.blanks = 0
+    }
+
+    // Makes the list at `at` in `open` loose when a blank line came before this
+    // one. A blank line in a quote counts only for lists in that quote.
+    fn loosen(&mut self, at: i64) {
+        if self.blanks > 0 && at > self.blank_in && let Container::List(n) = self.open[at] { self.lists[n].loose = true }
+    }
+
+    fn continues_list(&self, matched: i64, mark: u8) -> bool {
+        matched < self.open.len() && (if let Container::List(n) = self.open[matched] { self.lists[n].mark == mark } else { false })
+    }
+
+    // Opens the list `marker` begins, or goes on with the one it belongs to.
+    fn open_item(&mut self, matched: i64, marker: Marker) {
+        if self.continues_list(matched, marker.mark) {
+            self.close_to(matched + 1)
+            self.loosen(matched)
+            self.blanks = 0
+        } else {
+            self.close_to(matched)
+            self.begin()
+            self.lists.push(List { mark: marker.mark, start: marker.start })
+            self.open.push(Container::List(self.lists.len() - 1))
+            self.blocks.push(Block::ListOpen(self.lists.len() - 1))
+        }
+    }
+
+    // Whether the line is the `===` or `---` that makes the paragraph above it
+    // a heading.
+    fn underline(&mut self, line: Line, at: i64) -> bool {
+        let mark = line.byte(at)
+        if (mark != b'=' && mark != b'-') || at + line.run(at) < line.end { return false }
+        let Leaf::Paragraph(lines) = self.leaf else { return false }
+        let text = self.take_references(lines.join("\n"))
+        if text == "" { return false }
+        self.leaf = Leaf::Empty
+        self.blocks.push(Block::Heading(if mark == b'=' { 1 } else { 2 }, text))
+        self.blanks = 0
+        true
+    }
+
+    // `text` without the link references it begins with, which are kept.
+    fn take_references(&mut self, text: String) -> String {
+        if !text.starts_with("[") { return text }
+        let source = source_of(text)
+        let mut at = 0
+        while let Some((label, reference, after)) = source.reference(at) {
+            if !self.references.contains_key(label) { self.references[label] = reference }
+            at = after
+        }
+        source.raw(at, source.chars.len())
+    }
+
+    // Whether `rule` is the row of dashes that makes the paragraph's last line
+    // a table's head.
+    fn begins_table(&mut self, rule: String) -> bool {
+        let Some(columns) = columns_of(rule) else { return false }
+        let Leaf::Paragraph(lines) = self.leaf else { return false }
+        let head = cells_of(lines.last().unwrap_or(""))
+        if head.len() != columns.len() || !(rule.contains("|") || lines.last().is_some_and(|l| l.contains("|"))) { return false }
+        if lines.len() > 1 { self.blocks.push(Block::Paragraph(lines[0..lines.len() - 1].join("\n"))) }
+        self.rows = #[head]
+        self.leaf = Leaf::Table(columns)
+        true
+    }
+}
+
+fn heading_at(line: Line, at: i64) -> Option<Block> {
+    if line.byte(at) != b'#' { return None }
+    let level = line.run(at)
+    let after = at + level
+    if level > 6 || (after < line.end && line.byte(after) != b' ' && line.byte(after) != b'\t') { return None }
+    let title = line.from(after).trim()
+    let bare = title.trim_end_matches('#')
+    Some(Block::Heading(level, if bare == "" || bare.ends_with(" ") { bare.trim() } else { title }))
+}
+
+fn fence_at(line: Line, at: i64, margin: i64) -> Option<Leaf> {
+    let mark = line.byte(at)
+    if mark != b'`' && mark != b'~' { return None }
+    let length = line.run(at)
+    if length < 3 { return None }
+    let info = line.from(at + length).trim()
+    if mark == b'`' && info.contains("`") { return None }
+    Some(Leaf::Fence(mark, length, at - margin, plain_text(info.split(" ")[0])))
+}
+
+// The alignment of each column a row of dashes sets; `None` for any other row.
+fn columns_of(rule: String) -> Option<Vec<String>> {
+    if rule.trim_matches("|-: ") != "" || !rule.contains("-") { return None }
+    let mut columns: Vec<String> = #[]
+    for cell in cells_of(rule) {
+        let dashes = cell.trim_matches(':')
+        if dashes == "" || dashes.trim_matches('-') != "" { return None }
+        columns.push(match (cell.starts_with(":"), cell.ends_with(":")) {
+            (true, true) => " align=\"center\""
+            (false, true) => " align=\"right\""
+            (true, false) => " align=\"left\""
+            _ => ""
+        })
+    }
+    Some(columns)
+}
+
+fn row_of(cells: Vec<String>, columns: Vec<String>, tag: String, references: Map<String, Reference>) -> String {
+    let mut out = "<tr>"
+    for n in 0..columns.len() {
+        let text = if n < cells.len() { inline(cells[n], references) } else { "" }
+        out += f"<{tag}{columns[n]}>{text}</{tag}>"
+    }
+    out + "</tr>\n"
+}
+
+// A table row's cells. A bar after a backslash is text.
+fn cells_of(line: String) -> Vec<String> {
+    let text = line.trim()
+    let mut cells: Vec<String> = #[]
+    let mut cell = ""
+    let mut escaped = false
+    for c in text {
+        if c == '|' && !escaped {
+            cells.push(cell.trim())
+            cell = ""
+        } else {
+            if escaped && c != '|' { cell.push('\\') }
+            if c != '\\' || escaped { cell.push(c) }
+        }
+        escaped = c == '\\' && !escaped
+    }
+    if escaped { cell.push('\\') }
+    if cell.trim() != "" || !text.ends_with("|") { cells.push(cell.trim()) }
+    // A bar at the start of the row has no cell before it.
+    if text.starts_with("|") { cells[1..cells.len()] } else { cells }
+}
+
+fn html_of(blocks: Vec<Block>, lists: Vec<List>, references: Map<String, Reference>) -> String {
+    let mut out = ""
+    // For each open quote or list, whether a paragraph in it goes without `<p>`.
+    let mut tight: Vec<bool> = #[]
+    let mut in_item = false
+    for block in blocks {
+        let starts_item = in_item
+        in_item = false
+        match block {
+            Block::QuoteOpen => {
+                end_line(&mut out)
+                out += "<blockquote>\n"
+                tight.push(false)
+            }
+            Block::QuoteClose => {
+                let _ = tight.pop()
+                end_line(&mut out)
+                out += "</blockquote>\n"
+            }
+            Block::ListOpen(n) => {
+                end_line(&mut out)
+                let list = lists[n]
+                out += if !is_ordered(list) { "<ul>\n" } else if list.start == 1 { "<ol>\n" } else { f"<ol start=\"{list.start}\">\n" }
+                tight.push(!list.loose)
+            }
+            Block::ListClose(n) => {
+                let _ = tight.pop()
+                out += if is_ordered(lists[n]) { "</ol>\n" } else { "</ul>\n" }
+            }
+            Block::ItemOpen => {
+                out += "<li>"
+                in_item = true
+            }
+            Block::ItemClose => out += "</li>\n"
+            Block::Paragraph(source) => {
+                let task = if starts_item { task_of(source) } else { "" }
+                let html = task + inline(if task == "" { source } else { source.substring(4, source.byte_len()) }, references)
+                if tight.last().unwrap_or(false) {
+                    if !starts_item { end_line(&mut out) }
+                    out += html
+                } else {
+                    end_line(&mut out)
+                    out += f"<p>{html}</p>\n"
+                }
+            }
+            Block::Heading(level, source) => {
+                end_line(&mut out)
+                out += f"<h{level}>{inline(source, references)}</h{level}>\n"
+            }
+            Block::Table(columns, rows) => {
+                end_line(&mut out)
+                out += f"<table>\n<thead>\n{row_of(rows[0], columns, "th", references)}</thead>\n"
+                if rows.len() > 1 {
+                    out += "<tbody>\n"
+                    for cells in rows[1..rows.len()] { out += row_of(cells, columns, "td", references) }
+                    out += "</tbody>\n"
+                }
+                out += "</table>\n"
+            }
+            Block::Html(html) => {
+                end_line(&mut out)
+                out += html
+            }
+        }
+    }
+    out
+}
+
+fn is_ordered(list: List) -> bool { list.mark == b'.' || list.mark == b')' }
+
+fn end_line(out: &mut String) {
+    if *out != "" && !out.ends_with("\n") { *out += "\n" }
+}
+
+// The checkbox of a task, `[ ]` or `[x]` at the start of an item.
+fn task_of(text: String) -> String {
+    if text.starts_with("[ ] ") {
+        "<input type=\"checkbox\" disabled> "
+    } else if text.starts_with("[x] ") || text.starts_with("[X] ") {
+        "<input type=\"checkbox\" checked disabled> "
+    } else {
+        ""
+    }
+}
+
+// A piece of inline text, in order.
+enum Piece {
+    Nothing
+    Text(String)
+    // Shown everywhere but in an image's description, which is plain text.
+    Tag(String)
+    // The marks at this place in `Marks`.
+    Marks(i64)
+    ImageOpen(String)
+    ImageClose(String)
+}
+
+// A run of `*`, `_` or `~`, which may open emphasis, close it, or both.
+struct Marks {
+    mark: char
+    length: i64
+    // How many are still text.
+    left: i64
+    opens: bool
+    closes: bool
+    // The runs beside it that may still pair; -1 for none.
+    before: i64
+    after: i64 = -1
+    // The tags it closes, in order, and the ones it opens, last first.
+    closing: Vec<String> = #[]
+    opening: Vec<String> = #[]
+}
+
+// A `[` or `![` whose `]` is still to come.
+struct Bracket {
+    piece: i64
+    at: i64
+    image: bool
+    // Whether there is a bracket inside, which a reference's label has not.
+    holds: bool = false
+    // The last run of marks before it.
+    marks: i64
+}
+
+struct Target {
+    url: String
+    title: String
+    after: i64
+}
+
+// Text, with what a link's address needs to be read without searching for it.
+struct Source {
+    chars: Vec<char>
+    // Whether a backslash makes the character plain text.
+    plain: Vec<bool>
+    // The next space, `"` and `'` from each place; the length for none.
+    space: Vec<i64>
+    double: Vec<i64>
+    single: Vec<i64>
+    // For each `(`, its `)`, or -1; and how many are open before each place.
+    paired: Vec<i64>
+    level: Vec<i64>
+    // For each run of backticks, the next one as long, or -1.
+    ticks: Map<i64, i64>
+}
+
+fn source_of(text: String) -> Source {
+    let chars: Vec<char> = text.chars().collect()
+    let n = chars.len()
+    let mut plain = #[false; n + 1]
+    let mut paired = #[-1; n + 1]
+    let mut level = #[0; n + 1]
+    let mut open: Vec<i64> = #[]
+    for i in 0..n {
+        level[i] = open.len()
+        if plain[i] { continue }
+        match chars[i] {
+            '\\' => plain[i + 1] = i + 1 < n && chars[i + 1].is_ascii_punctuation()
+            '(' => open.push(i)
+            ')' => if let Some(at) = open.pop() { paired[at] = i }
+            _ => ()
+        }
+    }
+    level[n] = open.len()
+    let mut space = #[n; n + 1]
+    let mut double = #[n; n + 1]
+    let mut single = #[n; n + 1]
+    let mut ticks: Map<i64, i64> = {}
+    let mut latest: Map<i64, i64> = {}
+    let mut run = 0
+    for k in 0..n {
+        let i = n - 1 - k
+        let c = chars[i]
+        space[i] = if c.is_whitespace() { i } else { space[i + 1] }
+        double[i] = if c == '"' && !plain[i] { i } else { double[i + 1] }
+        single[i] = if c == '\'' && !plain[i] { i } else { single[i + 1] }
+        if c == '`' { run += 1 }
+        if run > 0 && (c != '`' || i == 0) {
+            let start = if c == '`' { i } else { i + 1 }
+            ticks[start] = latest.get(run).unwrap_or(-1)
+            latest[run] = start
+            run = 0
+        }
+    }
+    Source { chars, plain, space, double, single, paired, level, ticks }
+}
+
+impl Source {
+    fn at(&self, i: i64) -> char { if i >= 0 && i < self.chars.len() { self.chars[i] } else { ' ' } }
+
+    fn run(&self, at: i64) -> i64 {
+        let mut i = at
+        while i < self.chars.len() && self.chars[i] == self.chars[at] { i += 1 }
+        i - at
+    }
+
+    // The characters `from..to` without the backslashes that escape others.
+    fn text(&self, from: i64, to: i64) -> String {
+        let mut out = ""
+        for i in from..to {
+            if self.chars[i] != '\\' || self.plain[i] || !self.plain[i + 1] { out.push(self.chars[i]) }
+        }
+        unescaped(out)
+    }
+
+    fn skip(&self, at: i64) -> i64 {
+        let mut i = at
+        while i < self.chars.len() && self.chars[i].is_whitespace() { i += 1 }
+        i
+    }
+
+    // Where the title that begins at `at` ends: `"..."`, `'...'` or `(...)`.
+    fn title_end(&self, at: i64) -> Option<i64> {
+        match self.at(at) {
+            '"' => Some(self.double[at + 1])
+            '\'' => Some(self.single[at + 1])
+            '(' if self.paired[at] > 0 => Some(self.paired[at])
+            _ => None
+        }
+    }
+
+    // The `(address "title")` that begins at `at`.
+    fn target(&self, at: i64) -> Option<Target> {
+        let n = self.chars.len()
+        if self.at(at) != '(' { return None }
+        let start = self.skip(at + 1)
+        let mut from = start
+        let mut to = start
+        let mut i = start
+        if self.at(start) == '<' {
+            i += 1
+            while i < n && self.chars[i] != '\n' && self.chars[i] != '<' && (self.chars[i] != '>' || self.plain[i]) { i += 1 }
+            if self.at(i) != '>' { return None }
+            from = start + 1
+            to = i
+            i += 1
+        } else {
+            // The address ends at a space, or at the `)` that pairs with the
+            // first `(`, with every other pair in it complete.
+            let close = self.paired[at]
+            to = self.space[start]
+            if close >= start && close < to { to = close }
+            if self.level[to] != self.level[start] { return None }
+            i = to
+        }
+        let mut title = ""
+        let next = self.skip(i)
+        if next > i && let Some(end) = self.title_end(next) {
+            if self.at(self.skip(end + 1)) != ')' { return None }
+            title = self.text(next + 1, end)
+            i = end + 1
+        }
+        let last = self.skip(i)
+        if last >= n || self.chars[last] != ')' { return None }
+        Some(Target { url: self.text(from, to), title, after: last + 1 })
+    }
+
+    // The link reference that begins at `at`: its label, where it goes, and the
+    // place after its line.
+    fn reference(&self, at: i64) -> Option<(String, Reference, i64)> {
+        let n = self.chars.len()
+        let start = self.skip(at)
+        if self.at(start) != '[' { return None }
+        let mut close = start + 1
+        while close < n && (self.plain[close] || (self.chars[close] != '[' && self.chars[close] != ']')) { close += 1 }
+        let label = label_of(self.raw(start + 1, close))
+        if label == "" || self.at(close) != ']' || self.at(close + 1) != ':' { return None }
+        let from = self.skip(close + 2)
+        if from >= n { return None }
+        let mut to = self.space[from]
+        let mut url = ""
+        if self.chars[from] == '<' {
+            to = from + 1
+            while to < n && self.chars[to] != '\n' && self.chars[to] != '<' && (self.chars[to] != '>' || self.plain[to]) { to += 1 }
+            if self.at(to) != '>' { return None }
+            url = self.text(from + 1, to)
+            to += 1
+            if to < n && !self.chars[to].is_whitespace() { return None }
+        } else {
+            url = self.text(from, to)
+        }
+        let next = self.skip(to)
+        if next > to && let Some(end) = self.title_end(next) {
+            if end < n && let Some(after) = self.line_end(end + 1) {
+                return Some((label, Reference { url, title: self.text(next + 1, end) }, after))
+            }
+        }
+        Some((label, Reference { url, title: "" }, self.line_end(to)?))
+    }
+
+    // The place after the line `at` is on, when only spaces are left on it.
+    fn line_end(&self, at: i64) -> Option<i64> {
+        let mut i = at
+        while i < self.chars.len() && self.chars[i] == ' ' { i += 1 }
+        if i >= self.chars.len() { Some(i) } else if self.chars[i] == '\n' { Some(i + 1) } else { None }
+    }
+
+    // What the `]` at `close` ends when no address follows: a link by
+    // reference, whose label is the next pair of brackets or this one.
+    fn referenced(&self, bracket: Bracket, close: i64, references: Map<String, Reference>) -> Option<Target> {
+        if references.is_empty() { return None }
+        let from = bracket.at + (if bracket.image { 2 } else { 1 })
+        if self.at(close + 1) == '[' {
+            let mut end = close + 2
+            while end < self.chars.len() && (self.plain[end] || (self.chars[end] != '[' && self.chars[end] != ']')) { end += 1 }
+            if self.at(end) == ']' && end > close + 2 {
+                let r = references.get(label_of(self.raw(close + 2, end)))?
+                return Some(Target { url: r.url, title: r.title, after: end + 1 })
+            }
+            if self.at(end) == ']' && !bracket.holds && let Some(r) = references.get(label_of(self.raw(from, close))) {
+                return Some(Target { url: r.url, title: r.title, after: end + 1 })
+            }
+        }
+        if bracket.holds { return None }
+        let r = references.get(label_of(self.raw(from, close)))?
+        Some(Target { url: r.url, title: r.title, after: close + 1 })
+    }
+
+    // An address in angle brackets: `<https://..>`, `<mailto:..>` or
+    // `<ada@example.com>`. Gives the address, its text, and the place after it.
+    fn bracketed(&self, at: i64) -> Option<(String, String, i64)> {
+        let mut end = at + 1
+        while end < self.chars.len() && !self.chars[end].is_whitespace() && self.chars[end] != '<' && self.chars[end] != '>' { end += 1 }
+        if self.at(end) != '>' { return None }
+        let text = self.raw(at + 1, end)
+        if let Some((scheme, rest)) = text.split_once(":") {
+            return if rest != "" && SCHEMES.contains(scheme.to_lowercase()) { Some((text, text, end + 1)) } else { None }
+        }
+        let name, host = text.split_once("@")?
+        let fits = |part: String, signs: String| part != "" && part.chars().all(|c| c.is_ascii_alphanumeric() || signs.contains(c.to_string()))
+        if fits(name, ".!#$%&'*+/=?^_`{|}~-") && fits(host, ".-") { Some((f"mailto:{text}", text, end + 1)) } else { None }
+    }
+
+    // A word that is an address: it starts `http://` or `https://`. Gives the
+    // address and the place after it.
+    fn address(&self, at: i64) -> Option<(String, i64)> {
+        if self.at(at - 1).is_alphanumeric() { return None }
+        let start = at
+        let scheme = if self.reads(start, "https://") { 8 } else if self.reads(start, "http://") { 7 } else { return None }
+        let mut end = start
+        let mut open = 0
+        while end < self.chars.len() && !self.chars[end].is_whitespace() && !['<', '>', '"'].contains(self.chars[end]) {
+            if self.chars[end] == '(' { open += 1 }
+            if self.chars[end] == ')' { open -= 1 }
+            end += 1
+        }
+        // Punctuation at the end belongs to the sentence, and so does a `)`
+        // the address did not open.
+        while end > start && (['.', ',', ':', ';', '!', '?', '\'', '*', '_', '~', ']'].contains(self.chars[end - 1]) || (self.chars[end - 1] == ')' && open < 0)) {
+            if self.chars[end - 1] == ')' { open += 1 }
+            end -= 1
+        }
+        if end - start <= scheme { None } else { Some((self.raw(start, end), end)) }
+    }
+
+    fn raw(&self, from: i64, to: i64) -> String { self.chars[from..to].map(|c| c.to_string()).join("") }
+
+    fn reads(&self, at: i64, word: String) -> bool {
+        for (n, c) in word.chars().enumerate() { if self.at(at + n) != c { return false } }
+        true
+    }
+
+    // The character an entity such as `&copy;` or `&#169;` at `at` names, or the
+    // `&` itself, and the place after it.
+    fn entity(&self, at: i64) -> (String, i64) {
+        let mut end = at + 1
+        while self.at(end).is_ascii_alphanumeric() || self.at(end) == '#' { end += 1 }
+        if self.at(end) == ';' && let named = self.raw(at, end + 1) && unescaped(named) != named { return (unescaped(named), end + 1) }
+        ("&", at + 1)
+    }
+
+    // The run of marks at `at`, and whether what is beside it lets it open and
+    // close: text on the inner side, and for `_` no word on the outer one.
+    fn marks(&self, at: i64, before: i64) -> Marks {
+        let mark = self.chars[at]
+        let length = self.run(at)
+        let left, right = self.at(at - 1), self.at(at + length)
+        let blank = |c: char| c.is_whitespace()
+        let sign = |c: char| !blank(c) && !c.is_alphanumeric()
+        let opening = !blank(right) && (!sign(right) || blank(left) || sign(left))
+        let closing = !blank(left) && (!sign(left) || blank(right) || sign(right))
+        let opens = if mark == '_' { opening && (!closing || sign(left)) } else { opening }
+        let closes = if mark == '_' { closing && (!opening || sign(right)) } else { closing }
+        Marks { mark, length, left: length, opens, closes, before }
+    }
+}
+
+fn inline(text: String, references: Map<String, Reference>) -> String {
+    let source = source_of(text.trim_end())
+    let n = source.chars.len()
+    let mut pieces: Vec<Piece> = #[]
+    let mut marks: Vec<Marks> = #[]
+    let mut last = -1
+    let mut brackets: Vec<Bracket> = #[]
+    // A `[` before this many of `brackets` has a link inside, and a link holds
+    // no other.
+    let mut spent = 0
+    let mut run = ""
+    let mut i = 0
+    while i < n {
+        let c = source.chars[i]
+        if source.plain[i] {
+            push_escaped(&mut run, c)
+            i += 1
+            continue
+        }
+        match c {
+            '\\' if source.plain[i + 1] => i += 1
+            '\\' if source.at(i + 1) == '\n' => {
+                flush(&mut pieces, &mut run)
+                pieces.push(Piece::Tag("<br>"))
+                i += 1
+            }
+            // Two spaces at a line's end break it, and fewer are dropped.
+            ' ' => {
+                let length = source.run(i)
+                i += length
+                if source.at(i) != '\n' || i >= n {
+                    run += " ".repeat(length)
+                } else if length >= 2 {
+                    flush(&mut pieces, &mut run)
+                    pieces.push(Piece::Tag("<br>"))
+                }
+            }
+            '&' => {
+                let text, after = source.entity(i)
+                for c in text { push_escaped(&mut run, c) }
+                i = after
+            }
+            '`' => {
+                let length = source.run(i)
+                match source.ticks.get(i) {
+                    Some(end) if end >= 0 => {
+                        flush(&mut pieces, &mut run)
+                        pieces.push(Piece::Tag("<code>"))
+                        pieces.push(Piece::Text(escape(code_text(source.raw(i + length, end)))))
+                        pieces.push(Piece::Tag("</code>"))
+                        i = end + length
+                    }
+                    _ => {
+                        run += "`".repeat(length)
+                        i += length
+                    }
+                }
+            }
+            '*' | '_' | '~' => {
+                let next = source.marks(i, last)
+                i += next.length
+                if c == '~' && next.length > 2 {
+                    run += "~".repeat(next.length)
+                } else {
+                    flush(&mut pieces, &mut run)
+                    if last >= 0 { marks[last].after = marks.len() }
+                    last = marks.len()
+                    pieces.push(Piece::Marks(last))
+                    marks.push(next)
+                }
+            }
+            '[' | '!' if c == '[' || (source.at(i + 1) == '[' && !source.plain[i + 1]) => {
+                flush(&mut pieces, &mut run)
+                let outer = brackets.len() - 1
+                if outer >= 0 { brackets[outer].holds = true }
+                brackets.push(Bracket { piece: pieces.len(), at: i, image: c == '!', marks: last })
+                pieces.push(Piece::Text(if c == '!' { "![" } else { "[" }))
+                i += if c == '!' { 2 } else { 1 }
+            }
+            ']' => {
+                let opened = brackets.pop()
+                let dead = brackets.len() < spent
+                spent = spent.min(brackets.len())
+                let Some(bracket) = opened else {
+                    run += "]"
+                    i += 1
+                    continue
+                }
+                let target = if dead && !bracket.image { None } else { source.target(i + 1).or_else(|| source.referenced(bracket, i, references)) }
+                let Some(link) = target else {
+                    run += "]"
+                    i += 1
+                    continue
+                }
+                flush(&mut pieces, &mut run)
+                last = pair(&mut marks, bracket.marks, last)
+                let title = if link.title == "" { "" } else { f" title=\"{escape(link.title)}\"" }
+                if bracket.image {
+                    if let Some(url) = safe_url(link.url, ["http", "https"]) {
+                        pieces[bracket.piece] = Piece::ImageOpen(f"<img src=\"{escape(url)}\" alt=\"")
+                        pieces.push(Piece::ImageClose(f"\"{title}>"))
+                    } else {
+                        pieces[bracket.piece] = Piece::Nothing
+                    }
+                } else {
+                    if let Some(url) = safe_url(link.url, SCHEMES) {
+                        pieces[bracket.piece] = Piece::Tag(f"<a href=\"{escape(url)}\"{title}>")
+                        pieces.push(Piece::Tag("</a>"))
+                    } else {
+                        pieces[bracket.piece] = Piece::Nothing
+                    }
+                    spent = brackets.len()
+                }
+                i = link.after
+            }
+            '<' | 'h' => match if c == '<' { source.bracketed(i) } else { source.address(i).map(|(url, after)| (url, url, after)) } {
+                // Inside brackets a bare word may become part of a link.
+                Some((url, text, after)) if c == '<' || brackets.is_empty() => {
+                    flush(&mut pieces, &mut run)
+                    pieces.push(Piece::Tag(f"<a href=\"{escape(encoded(url))}\">"))
+                    pieces.push(Piece::Text(escape(text)))
+                    pieces.push(Piece::Tag("</a>"))
+                    spent = brackets.len()
+                    i = after
+                }
+                _ => {
+                    push_escaped(&mut run, c)
+                    i += 1
+                }
+            }
+            _ => {
+                push_escaped(&mut run, c)
+                i += 1
+            }
+        }
+    }
+    flush(&mut pieces, &mut run)
+    let _ = pair(&mut marks, -1, last)
+    let mut out = ""
+    let mut images = 0
+    for piece in pieces {
+        match piece {
+            Piece::Nothing => ()
+            Piece::Text(html) => out += html
+            Piece::Tag(html) => if images == 0 { out += html }
+            Piece::Marks(at) => {
+                let each = marks[at]
+                if images == 0 { for tag in each.closing { out += tag } }
+                out += each.mark.to_string().repeat(each.left)
+                if images == 0 { for tag in each.opening.rev() { out += tag } }
+            }
+            Piece::ImageOpen(html) => {
+                if images == 0 { out += html }
+                images += 1
+            }
+            Piece::ImageClose(html) => {
+                images -= 1
+                if images == 0 { out += html }
+            }
+        }
+    }
+    out
+}
+
+fn flush(pieces: &mut Vec<Piece>, run: &mut String) {
+    if *run != "" { pieces.push(Piece::Text(*run)) }
+    *run = ""
+}
+
+// Pairs the runs after `floor` up to `last`, the last one that may pair, and
+// takes them out of the list. This is CommonMark's own procedure: where no run
+// opens what a run closes, later runs of its kind do not look further back.
+fn pair(marks: &mut Vec<Marks>, floor: i64, last: i64) -> i64 {
+    if last == floor { return floor }
+    let mut closer = last
+    while marks[closer].before != floor { closer = marks[closer].before }
+    let mut floors = [floor; 24]
+    while closer >= 0 {
+        if !marks[closer].closes {
+            closer = marks[closer].after
+            continue
+        }
+        let kind = kind_of(marks[closer])
+        let mut opener = marks[closer].before
+        while opener > floors[kind] && !pairs_with(marks[opener], marks[closer]) { opener = marks[opener].before }
+        if opener <= floors[kind] {
+            floors[kind] = marks[closer].before
+            let next = marks[closer].after
+            if !marks[closer].opens { unlink(marks, closer) }
+            closer = next
+            continue
+        }
+        let width = if marks[opener].left >= 2 && marks[closer].left >= 2 { 2 } else { 1 }
+        let tag = if marks[closer].mark == '~' { "del" } else if width == 2 { "strong" } else { "em" }
+        marks[opener].opening.push(f"<{tag}>")
+        marks[closer].closing.push(f"</{tag}>")
+        marks[opener].left -= width
+        marks[closer].left -= width
+        marks[opener].after = closer
+        marks[closer].before = opener
+        if marks[opener].left == 0 { unlink(marks, opener) }
+        if marks[closer].left == 0 {
+            let next = marks[closer].after
+            unlink(marks, closer)
+            closer = next
+        }
+    }
+    if floor >= 0 { marks[floor].after = -1 }
+    floor
+}
+
+fn unlink(marks: &mut Vec<Marks>, at: i64) {
+    let before, after = marks[at].before, marks[at].after
+    if before >= 0 { marks[before].after = after }
+    if after >= 0 { marks[after].before = before }
+}
+
+// Runs that look back for the same openers.
+fn kind_of(run: Marks) -> i64 {
+    match run.mark {
+        '~' => 18 + run.length
+        mark => (if mark == '*' { 0 } else { 6 }) + (if run.opens { 3 } else { 0 }) + run.length % 3
+    }
+}
+
+fn pairs_with(opener: Marks, closer: Marks) -> bool {
+    if opener.mark != closer.mark || !opener.opens { return false }
+    if closer.mark == '~' { return opener.length == closer.length }
+    // A run that could go either way pairs only where the lengths fit, so
+    // `**a*b**` is not cut in the middle.
+    !((opener.closes || closer.opens) && (opener.length + closer.length) % 3 == 0 && (opener.length % 3 != 0 || closer.length % 3 != 0))
+}
+
+// A code span's text: its lines joined, and one space at each end dropped,
+// which lets it begin or end with a backtick.
+fn code_text(raw: String) -> String {
+    let text = raw.replace("\n", " ")
+    if text.starts_with(" ") && text.ends_with(" ") && text.trim() != "" { text.substring(1, text.byte_len() - 1) } else { text }
+}
+
+// `url`, encoded, when it is relative or its scheme is one of `schemes`. A
+// browser skips spaces and control characters before and in a scheme, so it is
+// looked for without them.
+fn safe_url(url: String, schemes: [String]) -> Option<String> {
+    let mut bare = ""
+    for c in url { if c as u32 > 0x20 && c as u32 != 0x7F { bare.push(c) } }
+    if let Some((head, _)) = bare.split_once(":") {
+        if !head.contains("/") && !head.contains("?") && !head.contains("#") && !schemes.contains(head.to_lowercase()) { return None }
+    }
+    Some(encoded(url))
+}
+
+// `url` with every character an address cannot hold as its `%XX` bytes.
+fn encoded(url: String) -> String {
+    let mut out = ""
+    for byte in url.bytes() {
+        let c = byte as char
+        if c.is_ascii_alphanumeric() || "-_.~!*'();/?:@&=+$,#%".contains(c.to_string()) { out.push(c) } else { out += f"%{byte:02X}" }
+    }
+    out
+}
+
+// `text` without the backslashes that escape its signs, and with its entities
+// as the characters they name.
+fn plain_text(text: String) -> String {
+    let source = source_of(text)
+    source.text(0, source.chars.len())
+}
+
+// `text` with its entities as the characters they name.
+fn unescaped(text: String) -> String { if text.contains("&") { html::unescape(text) } else { text } }
+
+// A reference's label as labels are compared: case and the width of spaces do
+// not matter.
+fn label_of(text: String) -> String { text.split_whitespace().join(" ").to_lowercase() }
+
+fn escape(text: String) -> String {
+    let mut out = ""
+    for c in text { push_escaped(&mut out, c) }
+    out
+}
+
+fn push_escaped(out: &mut String, c: char) {
+    match c {
+        '&' => *out += "&amp;"
+        '<' => *out += "&lt;"
+        '>' => *out += "&gt;"
+        '"' => *out += "&quot;"
+        '\'' => *out += "&#39;"
+        _ => out.push(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {std::time, super::render}
+
+    fn shows(cases: [(String, String)]) {
+        for (text, html) in cases { assert_eq(render(text).trim_end(), html, text) }
+    }
+
+    #[test]
+    fn paragraphs_headings_rules_and_breaks() {
+        shows([
+            ("Hello\nthere\n\nAgain", "<p>Hello\nthere</p>\n<p>Again</p>")
+            ("# One\n###### Six ##", "<h1>One</h1>\n<h6>Six</h6>")
+            ("Title\n=====\nSub\n---", "<h1>Title</h1>\n<h2>Sub</h2>")
+            ("####### seven", "<p>####### seven</p>")
+            ("#tag", "<p>#tag</p>")
+            ("##", "<h2></h2>")
+            ("#\tTab", "<h1>Tab</h1>")
+            ("a\n\n***\n\nb", "<p>a</p>\n<hr>\n<p>b</p>")
+            ("one  \ntwo\\\nthree", "<p>one<br>\ntwo<br>\nthree</p>")
+        ])
+    }
+
+    #[test]
+    fn emphasis_code_and_escapes() {
+        shows([
+            ("*a* **b** ***c*** ~~d~~ _e_ __f__", "<p><em>a</em> <strong>b</strong> <em><strong>c</strong></em> <del>d</del> <em>e</em> <strong>f</strong></p>")
+            ("**bold *both* bold**", "<p><strong>bold <em>both</em> bold</strong></p>")
+            ("snake_case_name 2 * 3 * 4", "<p>snake_case_name 2 * 3 * 4</p>")
+            ("**open and `a*b` `` ` ``", "<p>**open and <code>a*b</code> <code>`</code></p>")
+            ("\\*not\\* a\\b", "<p>*not* a\\b</p>")
+            ("&copy; &ouml; &#169; &#0; &nope; &amp;lt;", "<p>© ö © \u{FFFD} &amp;nope; &amp;lt;</p>")
+        ])
+    }
+
+    #[test]
+    fn links_and_images() {
+        shows([
+            ("[a *b*](/x \"T\")", "<p><a href=\"/x\" title=\"T\">a <em>b</em></a></p>")
+            ("[w](https://e.com/a_(b))", "<p><a href=\"https://e.com/a_(b)\">w</a></p>")
+            ("![alt \"q\"](i.png)", "<p><img src=\"i.png\" alt=\"alt &quot;q&quot;\"></p>")
+            ("See https://e.com/a?b=1&c=2.", "<p>See <a href=\"https://e.com/a?b=1&amp;c=2\">https://e.com/a?b=1&amp;c=2</a>.</p>")
+            ("<https://e.com>", "<p><a href=\"https://e.com\">https://e.com</a></p>")
+            ("[a](<my page> (T))", "<p><a href=\"my%20page\" title=\"T\">a</a></p>")
+            ("<ada@e.com> <irc://e.com> <mailto:x>", "<p><a href=\"mailto:ada@e.com\">ada@e.com</a> &lt;irc://e.com&gt; <a href=\"mailto:x\">mailto:x</a></p>")
+            ("[not a link] (x) [a](b c)", "<p>[not a link] (x) [a](b c)</p>")
+            ("[a [b](c) d](e)", "<p>[a <a href=\"c\">b</a> d](e)</p>")
+        ])
+    }
+
+    #[test]
+    fn links_by_reference() {
+        shows([
+            ("[a][One] [two][] [Two] [none]\n\n[one]: /1 \"T\"\n[two]: </2>", "<p><a href=\"/1\" title=\"T\">a</a> <a href=\"/2\">two</a> <a href=\"/2\">Two</a> [none]</p>")
+            ("![pic][p]\n\n[p]: i.png", "<p><img src=\"i.png\" alt=\"pic\"></p>")
+            ("[a]: /first\n[a]: /second\n\n# [a]", "<h1><a href=\"/first\">a</a></h1>")
+            ("[x]: javascript:alert(1)\n\n[x]", "<p>x</p>")
+        ])
+    }
+
+    #[test]
+    fn nothing_in_the_text_runs() {
+        for text in [
+            "<script>alert(1)</script>"
+            "[x](javascript:alert(1))"
+            "[x](JaVaScRiPt:alert(1))"
+            "[x](<java script:alert(1)>)"
+            "[x](\u{1}javascript:alert(1))"
+            "[x](data:text/html,<script>)"
+            "[x](vbscript:x)"
+            "![x](javascript:alert(1))"
+            "![x\" onerror=\"alert(1)](i.png)"
+            "[x](/a\" onclick=\"alert(1))"
+            "[x](/a \"t\\\" onclick=alert(1) x\")"
+            "```\"><script>\nx\n```"
+        ] {
+            let html = render(text).to_lowercase()
+            assert(!html.contains("<script"), html)
+            assert(!html.contains("href=\"javascript") && !html.contains("src=\"javascript"), html)
+            assert(!html.contains("href=\"data") && !html.contains("href=\"vbscript"), html)
+            assert(!html.contains("\" on"), html)
+        }
+    }
+
+    #[test]
+    fn code_blocks_keep_their_text() {
+        shows([
+            ("```gos\nlet a = \"<b>\"\n\n  x\n```\nafter", "<pre><code class=\"language-gos\">let a = &quot;&lt;b&gt;&quot;\n\n  x\n</code></pre>\n<p>after</p>")
+            ("```\n\tif x {\n```", "<pre><code>\tif x {\n</code></pre>")
+            ("~~~\n```\n~~~", "<pre><code>```\n</code></pre>")
+            ("```\nnever closed", "<pre><code>never closed\n</code></pre>")
+            ("    indented\n\n      more", "<pre><code>indented\n\n  more\n</code></pre>")
+        ])
+    }
+
+    #[test]
+    fn lists_nest_and_quotes_hold_blocks() {
+        shows([
+            ("- a\n- b\n  - c\n- d", "<ul>\n<li>a</li>\n<li>b\n<ul>\n<li>c</li>\n</ul>\n</li>\n<li>d</li>\n</ul>")
+            ("3. a\n4. b", "<ol start=\"3\">\n<li>a</li>\n<li>b</li>\n</ol>")
+            ("- a\n\n- b", "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ul>")
+            ("- [x] done\n- [ ] not", "<ul>\n<li><input type=\"checkbox\" checked disabled> done</li>\n<li><input type=\"checkbox\" disabled> not</li>\n</ul>")
+            ("> # q\n> a\nlazy\n\nout", "<blockquote>\n<h1>q</h1>\n<p>a\nlazy</p>\n</blockquote>\n<p>out</p>")
+            ("text\n1986. A year", "<p>text\n1986. A year</p>")
+        ])
+    }
+
+    #[test]
+    fn tables_align_their_columns() {
+        shows([
+            ("| a | b |\n|:--|--:|\n| 1 | x \\| y |\n| 2 |", "<table>\n<thead>\n<tr><th align=\"left\">a</th><th align=\"right\">b</th></tr>\n</thead>\n<tbody>\n<tr><td align=\"left\">1</td><td align=\"right\">x | y</td></tr>\n<tr><td align=\"left\">2</td><td align=\"right\"></td></tr>\n</tbody>\n</table>")
+            ("a | b\nno table", "<p>a | b\nno table</p>")
+        ])
+    }
+
+    #[test]
+    fn text_in_any_script_is_kept() {
+        shows([("**Grüße** 日本語 `é` 👍🏽", "<p><strong>Grüße</strong> 日本語 <code>é</code> 👍🏽</p>")])
+    }
+
+    // Four times the text takes four times as long. Work that grew with the
+    // square of it would take sixteen.
+    #[test]
+    fn the_time_a_text_takes_grows_with_its_length() {
+        let took = |count: i64| {
+            let start = time::Instant::now()
+            for mark in ["*", "_", "**a ", "*a ", "[", "[a](", "![", "`", "`a ``", "> ", "- ", "~~a ", "|", "<https://", "\\"] {
+                assert(render(mark.repeat(count)).len() > 0)
+            }
+            start.elapsed().as_micros() as f64
+        }
+        let short = took(1_000)
+        let long = took(4_000)
+        assert(long < short * 10.0, f"{short} then {long} microseconds")
+    }
+}

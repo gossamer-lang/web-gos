@@ -1,0 +1,173 @@
+// HTTP/3 over QUIC (RFC 9114). A server answers each request with the
+// handler a program gives it, the same handler shape `std::http` serves;
+// a client sends requests and reads the responses whole. Every server and
+// client of the process shares one QUIC runtime thread. The module is part of
+// the library only with its `h3` feature.
+//
+//     use web::h3
+//
+//     h3::serve("0.0.0.0:4433", "cert.pem", "key.pem", |r| Ok(http::Response::text(200, "hi")))?
+
+#![cfg(feature = "h3")]
+
+use {std::encoding::base64, std::encoding::json, std::errors, std::http, web_h3_native}
+
+/// A request the server read, as the native half hands it over.
+struct WireRequest {
+    id: i64
+    method: String
+    path: String
+    query: String
+    headers: Vec<(String, String)>
+    /// The body in base64.
+    body: String
+    /// The body as text, an invalid UTF-8 sequence read as U+FFFD.
+    text: String
+}
+
+/// A response a client read, as the native half hands it over.
+struct WireResponse {
+    status: i64
+    headers: Vec<(String, String)>
+    /// The body in base64.
+    body: String
+    /// The body as text, an invalid UTF-8 sequence read as U+FFFD.
+    text: String
+}
+
+/// A response an HTTP/3 server sent.
+pub struct Response {
+    pub status: i64
+    pub headers: Vec<(String, String)>
+    pub body: Vec<u8>
+    /// The body as text, an invalid UTF-8 sequence read as U+FFFD.
+    pub text: String
+
+    /// The value of the header `name`, matched without regard to case.
+    pub fn header(&self, name: String) -> Option<String> {
+        for (key, value) in self.headers {
+            if key.to_lowercase() == name.to_lowercase() { return Some(value) }
+        }
+        None
+    }
+}
+
+/// A listening HTTP/3 server.
+pub struct Server {
+    handle: i64
+
+    /// The address the server is bound to, with the port a `:0` bind chose.
+    pub fn addr(&self) -> Result<String, errors::Error> {
+        web_h3_native::local_addr(self.handle).map_err(|e| errors::new(e))
+    }
+
+    /// Answers each request with `handler`, each on a goroutine of its own,
+    /// until the server is closed. A handler's `Err` is answered with 500.
+    pub fn serve(&self, handler: Fn(http::Request) -> Result<http::Response, errors::Error>) -> Result<(), errors::Error> {
+        cohort {
+            loop {
+                let Ok(text) = web_h3_native::accept(self.handle) else { break }
+                let wire = json::decode::<WireRequest>(text)?
+                spawn(|| answer(wire, handler))
+            }
+        }
+    }
+
+    /// Stops accepting requests; `serve` returns once those in progress are
+    /// answered.
+    pub fn close(&self) { web_h3_native::close(self.handle) }
+}
+
+/// A server bound to `addr` with the PEM certificate and key at the two
+/// paths. HTTP/3 always runs over TLS.
+pub fn listen(addr: String, cert_path: String, key_path: String) -> Result<Server, errors::Error> {
+    let handle = web_h3_native::listen(addr, cert_path, key_path).map_err(|e| errors::new(e))?
+    Ok(Server { handle })
+}
+
+/// Listens on `addr` and answers every request with `handler`.
+pub fn serve(addr: String, cert_path: String, key_path: String, handler: Fn(http::Request) -> Result<http::Response, errors::Error>) -> Result<(), errors::Error> {
+    listen(addr, cert_path, key_path)?.serve(handler)
+}
+
+/// An HTTP/3 client. Each request, from resolving the host to the last byte
+/// of the response, takes at most the client's `timeout_ms`; one still
+/// unanswered then is an `Err`.
+pub struct Client {
+    handle: i64
+
+    /// A client that verifies servers against the Mozilla root store.
+    pub fn new(timeout_ms: i64 = 30000) -> Result<Client, errors::Error> { client(false, timeout_ms) }
+
+    /// A client that trusts any certificate: for tests and self-signed
+    /// development servers only.
+    pub fn insecure(timeout_ms: i64 = 30000) -> Result<Client, errors::Error> { client(true, timeout_ms) }
+
+    pub fn get(&self, url: String) -> Result<Response, errors::Error> { self.request("GET", url, #[], #[]) }
+
+    pub fn head(&self, url: String) -> Result<Response, errors::Error> { self.request("HEAD", url, #[], #[]) }
+
+    pub fn delete(&self, url: String) -> Result<Response, errors::Error> { self.request("DELETE", url, #[], #[]) }
+
+    pub fn post(&self, url: String, body: Vec<u8>) -> Result<Response, errors::Error> { self.request("POST", url, #[], body) }
+
+    pub fn put(&self, url: String, body: Vec<u8>) -> Result<Response, errors::Error> { self.request("PUT", url, #[], body) }
+
+    /// Sends `method` to `url` with `headers` and `body`, and reads the
+    /// response whole.
+    pub fn request(&self, method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8>) -> Result<Response, errors::Error> {
+        let sent = web_h3_native::request(self.handle, method, url, json::encode(headers)?, body).map_err(|e| errors::new(e))?
+        let wire = json::decode::<WireResponse>(sent)?
+        Ok(Response { status: wire.status, headers: wire.headers, body: base64::decode(wire.body)?, text: wire.text })
+    }
+
+    /// Gives the client's connections back.
+    pub fn close(&self) { web_h3_native::client_close(self.handle) }
+}
+
+fn client(insecure: bool, timeout_ms: i64) -> Result<Client, errors::Error> {
+    let handle = web_h3_native::client(insecure, timeout_ms).map_err(|e| errors::new(e))?
+    Ok(Client { handle })
+}
+
+fn answer(wire: WireRequest, handler: Fn(http::Request) -> Result<http::Response, errors::Error>) {
+    let body = match base64::decode(wire.body) {
+        Ok(bytes) => bytes
+        Err(e) => panic(f"h3: the native half sent a body that is not base64: {e}")
+    }
+    let request = http::Request {
+        method: wire.method
+        path: wire.path
+        query: wire.query
+        query_pairs: #[]
+        headers: wire.headers
+        body: wire.text
+        raw_body: body
+        peer_addr: ""
+    }
+    let status, headers, out = match handler(request) {
+        Ok(response) => (response.status, with_content_type(response), body_of(response))
+        Err(e) => (500, #[("content-type", "text/plain; charset=utf-8")], e.message().bytes())
+    }
+    let headers_json = match json::encode(headers) {
+        Ok(text) => text
+        Err(e) => panic(f"h3: string header pairs did not encode: {e}")
+    }
+    let _ = web_h3_native::respond(wire.id, status, headers_json, out)
+}
+
+/// The response's headers, with its content type when no header names one,
+/// as `std::http`'s servers send it.
+fn with_content_type(response: http::Response) -> Vec<(String, String)> {
+    let mut headers = response.headers
+    if !headers.any(|(name, _)| name.to_lowercase() == "content-type") {
+        let content_type = if response.content_type == "" { "text/plain; charset=utf-8" } else { response.content_type }
+        headers.push(("content-type", content_type))
+    }
+    headers
+}
+
+/// The response body: its raw bytes when it carries some, else its text.
+fn body_of(response: http::Response) -> Vec<u8> {
+    if response.raw_bytes.is_empty() { response.body.bytes() } else { response.raw_bytes }
+}

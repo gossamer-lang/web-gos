@@ -1,0 +1,419 @@
+// Sending email. A `Mailer` sends a `Message`; `Smtp` hands it to a mail
+// server, `Console` prints it, and `Files` writes it to a folder, the last two
+// for development, where no mail should leave the machine:
+//
+//     use web::mail
+//
+//     let relay = mail::Smtp { host: "smtp.example.com", username: "app", password: secret }
+//     relay.send(mail::Message { from: "App <app@example.com>", to: #["ada@example.com"], subject: "Welcome", text: "Hello!" })?
+//
+// SMTP runs over TLS: STARTTLS on port 587 by default, or `Security::Implicit`
+// on port 465. Credentials are never sent over a connection without TLS, and
+// a header holding a line break is refused, so no caller-supplied text can add
+// a header of its own.
+use {
+    std::{errors, fs, net, path, time}
+    std::crypto::rand
+    std::encoding::{base64, hex}
+    std::net::mail
+}
+
+/// One email. `from` and each recipient are addresses as a header writes
+/// them: `Ada <ada@example.com>` or `ada@example.com`. `bcc` recipients get
+/// the message without being named in it.
+#[derive(Debug, PartialEq)]
+pub struct Message {
+    /// The sender. A message is refused until it names one; a framework that
+    /// has a site-wide sender fills it in when this is empty.
+    pub from: String = ""
+    pub to: Vec<String>
+    pub cc: Vec<String> = #[]
+    pub bcc: Vec<String> = #[]
+    pub reply_to: String = ""
+    pub subject: String
+    pub text: String
+    /// An HTML version, sent beside `text` as `multipart/alternative`.
+    pub html: String = ""
+}
+
+/// Something that sends messages.
+pub trait Mailer {
+    fn send(&self, message: Message) -> Result<(), errors::Error>
+}
+
+/// How an SMTP connection is protected.
+#[derive(Debug, PartialEq)]
+pub enum Security {
+    /// A plain connection upgraded with STARTTLS, which the server must offer.
+    StartTls
+    /// TLS from the first byte, as on port 465.
+    Implicit
+    /// No TLS: only for a relay on the same machine. Credentials are refused.
+    Plain
+}
+
+/// A mail server to hand messages to.
+#[derive(Debug, PartialEq)]
+pub struct Smtp {
+    pub host: String
+    pub port: i64 = 587
+    pub username: String = ""
+    pub password: String = ""
+    pub security: Security = Security::StartTls
+    /// The name this client gives in `EHLO`.
+    pub hello: String = "localhost"
+    /// A CA certificate (PEM) to trust instead of the system's, for a
+    /// self-hosted relay.
+    pub ca_pem: String = ""
+}
+
+/// Prints each message to standard output instead of sending it.
+pub struct Console {}
+
+/// Writes each message to `dir` as an `.eml` file instead of sending it.
+pub struct Files {
+    pub dir: String
+}
+
+impl Mailer for Console {
+    fn send(&self, message: Message) -> Result<(), errors::Error> {
+        println(render(message)?)
+        Ok(())
+    }
+}
+
+impl Mailer for Files {
+    fn send(&self, message: Message) -> Result<(), errors::Error> {
+        fs::create_dir_all(self.dir)?
+        let name = f"{time::now()}-{hex::encode(rand::bytes(6)?)}.eml"
+        fs::write(path::join(self.dir, name), render(message)?.bytes())
+    }
+}
+
+impl Mailer for Smtp {
+    fn send(&self, message: Message) -> Result<(), errors::Error> {
+        if self.username != "" && self.security == Security::Plain {
+            return Err(errors::new("mail: refusing to send credentials over a connection without TLS"))
+        }
+        let text = render(message)?
+        let from = address(message.from)?.email
+        let mut recipients: Vec<String> = #[]
+        for r in message.to.iter().chain(message.cc.iter()).chain(message.bcc.iter()) {
+            recipients.push(address(r)?.email)
+        }
+        if recipients.is_empty() {
+            return Err(errors::new("mail: a message needs at least one recipient"))
+        }
+        let mut conn = self.connect()?
+        conn.expect(220)?
+        let mut features = conn.command(f"EHLO {self.hello}", 250)?
+        if self.security == Security::StartTls {
+            if !features.any(|f| f.to_uppercase() == "STARTTLS") {
+                return Err(errors::new(f"mail: {self.host} does not offer STARTTLS"))
+            }
+            conn.command("STARTTLS", 220)?
+            conn = Conn { stream: self.secure(conn.stream)? }
+            features = conn.command(f"EHLO {self.hello}", 250)?
+        }
+        if self.username != "" {
+            self.authenticate(&mut conn, features)?
+        }
+        conn.command(f"MAIL FROM:<{from}>", 250)?
+        for r in recipients {
+            let code, lines = conn.exchange(f"RCPT TO:<{r}>")?
+            if code != 250 && code != 251 {
+                return Err(errors::new(f"mail: the server refused {r}: {code} {lines.join(" ")}"))
+            }
+        }
+        conn.command("DATA", 354)?
+        conn.write(dot_stuffed(text) + "\r\n.\r\n")?
+        conn.expect(250)?
+        let _ = conn.exchange("QUIT")
+        let _ = conn.stream.close()
+        Ok(())
+    }
+}
+
+impl Smtp {
+    fn connect(&self) -> Result<Conn, errors::Error> {
+        let stream = net::TcpStream::connect(f"{self.host}:{self.port}")?
+        if self.security == Security::Implicit {
+            return Ok(Conn { stream: self.secure(stream)? })
+        }
+        Ok(Conn { stream })
+    }
+
+    fn secure(&self, stream: net::TcpStream) -> Result<net::TcpStream, errors::Error> {
+        if self.ca_pem != "" {
+            stream.start_tls_ca(self.host, self.ca_pem)
+        } else {
+            stream.start_tls(self.host)
+        }
+    }
+
+    // `AUTH PLAIN` when the server offers it, `AUTH LOGIN` otherwise.
+    fn authenticate(&self, conn: &mut Conn, features: Vec<String>) -> Result<(), errors::Error> {
+        let auth = features.iter().find(|f| f.to_uppercase().starts_with("AUTH")).unwrap_or("").to_uppercase()
+        if auth.split(" ").any(|m| m == "PLAIN") {
+            let token = base64::encode(f"\0{self.username}\0{self.password}".bytes())
+            conn.command(f"AUTH PLAIN {token}", 235)?
+            return Ok(())
+        }
+        conn.command("AUTH LOGIN", 334)?
+        conn.command(base64::encode(self.username.bytes()), 334)?
+        conn.command(base64::encode(self.password.bytes()), 235)?
+        Ok(())
+    }
+}
+
+// An SMTP connection and the reply text read past the last line.
+struct Conn {
+    stream: net::TcpStream
+    pending: String = ""
+
+    fn write(&mut self, text: String) -> Result<(), errors::Error> {
+        self.stream.write_all(text.bytes())
+    }
+
+    // One line, without its line break.
+    fn line(&mut self) -> Result<String, errors::Error> {
+        loop {
+            if let Some((line, rest)) = self.pending.split_once("\r\n") {
+                self.pending = rest
+                return Ok(line)
+            }
+            let chunk = self.stream.read(4096)?
+            if chunk.is_empty() {
+                return Err(errors::new("mail: the server closed the connection"))
+            }
+            self.pending += String::from_utf8(chunk).map_err(|_| errors::new("mail: the server's reply is not UTF-8"))?
+        }
+    }
+
+    // A reply: its code and each line's text, the code removed.
+    fn reply(&mut self) -> Result<(i64, Vec<String>), errors::Error> {
+        let mut lines: Vec<String> = #[]
+        loop {
+            let line = self.line()?
+            if line.byte_len() < 3 {
+                return Err(errors::new(f"mail: a reply line is too short: {line}"))
+            }
+            let code = line.substring(0, 3).to_i64().ok_or_else(|| errors::new(f"mail: a reply has no code: {line}"))?
+            lines.push(if line.byte_len() > 4 { line.substring(4, line.byte_len()) } else { "" })
+            if line.byte_len() == 3 || line.byte_at(3) == 32 {
+                return Ok((code, lines))
+            }
+        }
+    }
+
+    fn expect(&mut self, code: i64) -> Result<Vec<String>, errors::Error> {
+        let got, lines = self.reply()?
+        if got != code {
+            return Err(errors::new(f"mail: expected {code}, the server answered {got} {lines.join(" ")}"))
+        }
+        Ok(lines)
+    }
+
+    fn exchange(&mut self, line: String) -> Result<(i64, Vec<String>), errors::Error> {
+        self.write(line + "\r\n")?
+        self.reply()
+    }
+
+    fn command(&mut self, line: String, code: i64) -> Result<Vec<String>, errors::Error> {
+        self.write(line + "\r\n")?
+        self.expect(code)
+    }
+}
+
+/// `message` as the RFC 5322 text a server receives: headers, then a body
+/// in base64, as `multipart/alternative` when it has an HTML version.
+pub fn render(message: Message) -> Result<String, errors::Error> {
+    let from = address(message.from)?
+    let mut out = f"From: {from}\r\n"
+    out += f"To: {address_list(message.to)?}\r\n"
+    if !message.cc.is_empty() {
+        out += f"Cc: {address_list(message.cc)?}\r\n"
+    }
+    if message.reply_to != "" {
+        out += f"Reply-To: {address(message.reply_to)?}\r\n"
+    }
+    out += f"Subject: {header_text(message.subject)?}\r\n"
+    out += f"Date: {time::Time::now().format("%a, %d %b %Y %H:%M:%S %z")?}\r\n"
+    let domain = from.email.rsplit_once("@").map(|(_, d)| d).unwrap_or("localhost")
+    out += f"Message-ID: <{hex::encode(rand::bytes(16)?)}@{domain}>\r\n"
+    out += "MIME-Version: 1.0\r\n"
+    if message.html == "" {
+        return Ok(out + part("text/plain", message.text))
+    }
+    let boundary = f"=_{hex::encode(rand::bytes(12)?)}"
+    out += f"Content-Type: multipart/alternative; boundary=\"{boundary}\"\r\n\r\n"
+    out += f"--{boundary}\r\n" + part("text/plain", message.text)
+    out += f"--{boundary}\r\n" + part("text/html", message.html)
+    Ok(out + f"--{boundary}--\r\n")
+}
+
+// A body part's headers and its text in base64, 76 characters a line.
+fn part(media: String, text: String) -> String {
+    let encoded = base64::encode(text.bytes())
+    let mut out = f"Content-Type: {media}; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+    let mut at = 0
+    while at < encoded.byte_len() {
+        let end = (at + 76).min(encoded.byte_len())
+        out += encoded.substring(at, end) + "\r\n"
+        at = end
+    }
+    out
+}
+
+// The address `text` names, refusing a line break.
+fn address(text: String) -> Result<mail::Address, errors::Error> {
+    if text.contains("\r") || text.contains("\n") {
+        return Err(errors::new("mail: an address holds a line break"))
+    }
+    mail::parse_address(text).map_err(|e| errors::wrap(e, f"mail: {text}"))
+}
+
+fn address_list(texts: Vec<String>) -> Result<String, errors::Error> {
+    let mut written: Vec<String> = #[]
+    for t in texts { written.push(f"{address(t)?}") }
+    Ok(written.join(", "))
+}
+
+// `text` as a header value: refused when it holds a line break, and written
+// as RFC 2047 encoded words when it is not printable ASCII.
+fn header_text(text: String) -> Result<String, errors::Error> {
+    if text.contains("\r") || text.contains("\n") {
+        return Err(errors::new("mail: a header holds a line break"))
+    }
+    if text.bytes().all(|b| b >= 32 && b < 127) {
+        return Ok(text)
+    }
+    // Each encoded word stays within RFC 2047's 75 characters: 45 bytes of
+    // text are 60 of base64, plus the 12 the framing takes.
+    let mut words: Vec<String> = #[]
+    let mut chunk = ""
+    for c in text.chars() {
+        let s = c.to_string()
+        if chunk.byte_len() + s.byte_len() > 45 {
+            words.push(f"=?UTF-8?B?{base64::encode(chunk.bytes())}?=")
+            chunk = ""
+        }
+        chunk += s
+    }
+    if chunk != "" {
+        words.push(f"=?UTF-8?B?{base64::encode(chunk.bytes())}?=")
+    }
+    Ok(words.join(" "))
+}
+
+// `text` with a `.` added before every line that starts with one, so no line
+// of the message ends the data early.
+fn dot_stuffed(text: String) -> String {
+    let lines = text.split("\r\n").map(|line| if line.starts_with(".") { "." + line } else { line })
+    lines.join("\r\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        std::{errors, net}
+        std::encoding::base64
+        super::{Mailer, Message, Security, Smtp, dot_stuffed, render}
+    }
+
+    fn message() -> Message {
+        Message { from: "App <app@example.com>", to: #["ada@example.com"], bcc: #["audit@example.com"], subject: "Hello", text: "first line\r\n.hidden dot\r\n" }
+    }
+
+    // A server that answers like a relay with no TLS, and answers what it was
+    // sent: each command, then the message's data.
+    fn relay(listener: net::TcpListener) -> Result<Vec<String>, errors::Error> {
+        let conn, _ = listener.accept()?
+        let mut seen: Vec<String> = #[]
+        let mut pending = ""
+        let mut in_data = false
+        conn.write_all("220 relay ready\r\n".bytes())?
+        loop {
+            let chunk = conn.read(4096)?
+            if chunk.is_empty() { return Ok(seen) }
+            pending += String::from_utf8(chunk)?
+            if in_data {
+                let Some((data, rest)) = pending.split_once("\r\n.\r\n") else { continue }
+                seen.push(data)
+                pending = rest
+                in_data = false
+                conn.write_all("250 queued\r\n".bytes())?
+            }
+            while let Some((line, rest)) = pending.split_once("\r\n") {
+                pending = rest
+                seen.push(line)
+                let reply = if line.starts_with("EHLO") {
+                    "250-relay\r\n250 SIZE 1000000\r\n"
+                } else if line == "DATA" {
+                    in_data = true
+                    "354 go ahead\r\n"
+                } else if line == "QUIT" {
+                    "221 bye\r\n"
+                } else {
+                    "250 ok\r\n"
+                }
+                conn.write_all(reply.bytes())?
+                if line == "QUIT" { return Ok(seen) }
+                if in_data { break }
+            }
+        }
+    }
+
+    fn send_through_relay(m: Message) -> Result<Vec<String>, errors::Error> {
+        let listener = net::TcpListener::bind("127.0.0.1:0")?
+        let port = listener.local_addr()?.rsplit_once(":").map(|(_, p)| p).unwrap_or("0").to_i64().unwrap_or(0)
+        let mut seen: Vec<String> = #[]
+        cohort {
+            let server = spawn(|| relay(listener))
+            Smtp { host: "127.0.0.1", port, security: Security::Plain }.send(m)?
+            seen = server.join()??
+        }?
+        Ok(seen)
+    }
+
+    #[test]
+    fn a_message_reaches_every_recipient_with_its_data_dot_stuffed() -> Result<(), errors::Error> {
+        let seen = send_through_relay(message())?
+        assert(seen.contains("MAIL FROM:<app@example.com>"), f"{seen}")
+        assert(seen.contains("RCPT TO:<ada@example.com>"))
+        assert(seen.contains("RCPT TO:<audit@example.com>"))
+        let Some(data) = seen.iter().find(|s| s.starts_with("From:")) else {
+            return Err(errors::new("the relay received the data"))
+        }
+        assert(data.contains("Subject: Hello\r\n"))
+        assert(!data.contains("audit@example.com"), "a bcc recipient is not named in the message")
+        let body = data.split("\r\n\r\n").last().unwrap_or("").replace("\r\n", "")
+        assert_eq(String::from_utf8(base64::decode(body)?)?, "first line\r\n.hidden dot\r\n")
+        assert_eq(dot_stuffed("a\r\n.b\r\n.."), "a\r\n..b\r\n...")
+        Ok(())
+    }
+
+    #[test]
+    fn an_html_message_carries_both_versions() -> Result<(), errors::Error> {
+        let text = render(Message { from: "a@example.com", to: #["b@example.com"], subject: "Héllo wörld", text: "plain", html: "<p>rich</p>" })?
+        assert(text.contains("Content-Type: multipart/alternative; boundary="))
+        assert(text.contains("Content-Type: text/html; charset=utf-8"))
+        assert(text.contains("Subject: =?UTF-8?B?"))
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_break_in_a_header_and_credentials_without_tls_are_refused() {
+        let injected = Message { from: "a@example.com", to: #["b@example.com"], subject: "hi\r\nBcc: evil@example.com", text: "x" }
+        assert(render(injected).is_err())
+        let bad_to = Message { from: "a@example.com", to: #["b@example.com\r\nBcc: evil@example.com"], subject: "hi", text: "x" }
+        assert(render(bad_to).is_err())
+        let plain = Smtp { host: "127.0.0.1", port: 1, username: "app", password: "pw", security: Security::Plain }
+        assert(plain.send(message()).is_err_and(|e| e.message().contains("without TLS")))
+    }
+
+    #[test]
+    fn a_message_without_a_sender_is_refused() {
+        assert(render(Message { to: #["b@example.com"], subject: "hi", text: "x" }).is_err())
+    }
+}

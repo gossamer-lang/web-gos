@@ -1,0 +1,219 @@
+// Cross-site request forgery protection by double-submit cookie with an
+// Origin / Referer check. A token is a random nonce and its HMAC under the
+// server's key; the cookie and the header (or form field) must carry the
+// same nonce, and the cookie's tag must be the key's.
+//
+//     use web::csrf
+//
+//     let config = csrf::config(key)
+//     csrf::check(request, csrf::RouteAuth::CookieSession, config)?
+use {std::crypto::{hmac, rand, subtle}, std::errors, std::http, std::http::{cookie, multipart}, crate::base64url}
+
+/// How a route authenticates. A route reached only with a bearer token is
+/// safe from cross-site forgery, since a browser never attaches one by itself.
+pub enum RouteAuth {
+    BearerOnly
+    CookieSession
+    None
+}
+
+/// Where the token travels and what requests are checked.
+pub struct Config {
+    pub cookie_name: String = "gos_csrf"
+    pub header_name: String = "X-CSRF-Token"
+    pub form_field: String = "_csrf"
+    /// The HMAC key, at least 32 bytes.
+    pub key: Vec<u8>
+    /// Origins accepted besides the request's own host; empty accepts only
+    /// the request's host.
+    pub trusted_origins: Vec<String> = #[]
+    pub secure: bool = true
+    pub same_site: String = "Lax"
+    pub max_age_secs: i64 = 86400
+    pub safe_methods: Vec<String> = #["GET", "HEAD", "OPTIONS", "TRACE"]
+    /// Path prefixes no check applies to.
+    pub exempt_prefixes: Vec<String> = #[]
+}
+
+/// The default configuration over `key`.
+pub fn config(key: Vec<u8>) -> Config { Config { key } }
+
+/// A fresh token: 32 random bytes and their HMAC-SHA-256 under `key`.
+pub fn issue_token(key: Vec<u8>) -> Result<String, errors::Error> {
+    check_key(key)?
+    let nonce = rand::bytes(32)?
+    Ok(f"{base64url::encode(nonce)}.{base64url::encode(hmac::sha256_mac(key, nonce))}")
+}
+
+/// Whether the token a request supplied matches its cookie's, and the
+/// cookie's was issued under `key`.
+pub fn verify_token(cookie_token: String, supplied_token: String, key: Vec<u8>) -> Result<(), errors::Error> {
+    check_key(key)?
+    let cookie_nonce, cookie_tag = split_token(cookie_token)?
+    let supplied_nonce, _ = split_token(supplied_token)?
+    if !subtle::constant_time_eq(cookie_nonce.bytes(), supplied_nonce.bytes()) {
+        return Err(errors::new("csrf: token mismatch"))
+    }
+    let nonce = base64url::decode(cookie_nonce).map_err(|e| errors::wrap(e, "csrf: cookie nonce decode"))?
+    let tag = base64url::decode(cookie_tag).map_err(|e| errors::wrap(e, "csrf: cookie signature decode"))?
+    if !subtle::constant_time_eq(tag, hmac::sha256_mac(key, nonce)) {
+        return Err(errors::new("csrf: signature mismatch"))
+    }
+    Ok(())
+}
+
+/// The token `request` supplies: its header, else the form field of a form
+/// body.
+pub fn extract_token(request: http::Request, config: Config) -> Option<String> {
+    let from_header = header(request, config.header_name).trim()
+    if from_header != "" { return Some(from_header) }
+    let content_type = header(request, "content-type")
+    if content_type.to_lowercase().starts_with("application/x-www-form-urlencoded") {
+        let field = request.form_value(config.form_field)
+        if field != "" { return Some(field) }
+    }
+    // A form that sends a file is multipart, and carries the token as one of
+    // its fields.
+    if content_type.to_lowercase().starts_with("multipart/form-data") {
+        let part = multipart::parse(request.raw_body, multipart::boundary(content_type)).iter().find(|p| p.name == config.form_field && p.filename == "")
+        if let Some(p) = part && let Ok(text) = String::from_utf8(p.content) && text.trim() != "" {
+            return Some(text.trim())
+        }
+    }
+    None
+}
+
+/// Whether `request` comes from an origin `config` accepts. A request with
+/// neither an Origin nor a Referer header passes only when its method is safe.
+pub fn origin_allowed(request: http::Request, config: Config) -> bool {
+    let origin = header(request, "origin")
+    let referer = header(request, "referer")
+    let candidate = if origin != "" {
+        origin
+    } else if referer != "" {
+        let from_referer = origin_of(referer)
+        if from_referer == "" { return is_safe(config, request.method) }
+        from_referer
+    } else {
+        return is_safe(config, request.method)
+    }
+    if !config.trusted_origins.is_empty() {
+        return config.trusted_origins.any(|t| trim_slash(t).to_lowercase() == trim_slash(candidate).to_lowercase())
+    }
+    let host = header(request, "host")
+    host != "" && host_of(candidate).to_lowercase() == host.to_lowercase()
+}
+
+/// Checks `request`: a safe method, an exempt path, or a bearer-only route
+/// passes; anything else needs an accepted origin and a cookie token that
+/// the supplied token matches.
+pub fn check(request: http::Request, route_auth: RouteAuth, config: Config) -> Result<(), errors::Error> {
+    match route_auth {
+        RouteAuth::BearerOnly => return Ok(())
+        RouteAuth::CookieSession | RouteAuth::None => {}
+    }
+    if is_safe(config, request.method) { return Ok(()) }
+    let path = request.path
+    if config.exempt_prefixes.any(|p| path.starts_with(p)) { return Ok(()) }
+    if !origin_allowed(request, config) { return Err(errors::new("csrf: origin not allowed")) }
+    let cookies = header(request, "cookie")
+    if cookies == "" { return Err(errors::new("csrf: missing cookie header")) }
+    let mut cookie_token = ""
+    for (name, value) in cookie::parse_cookie_header(cookies) {
+        if name == config.cookie_name { cookie_token = value }
+    }
+    if cookie_token == "" { return Err(errors::new("csrf: missing csrf cookie")) }
+    let Some(supplied) = extract_token(request, config) else {
+        return Err(errors::new("csrf: missing csrf token"))
+    }
+    verify_token(cookie_token, supplied, config.key)
+}
+
+/// `response` with the cookie carrying `token`.
+pub fn attach_cookie(response: http::Response, token: String, config: Config) -> http::Response {
+    let max_age = if config.max_age_secs > 0 { f"; Max-Age={config.max_age_secs}" } else { "" }
+    let secure = if config.secure { "; Secure" } else { "" }
+    let value = cookie::serialize(config.cookie_name, token) + f"; Path=/{max_age}{secure}; SameSite={config.same_site}"
+    response.with_header("set-cookie", value)
+}
+
+fn check_key(key: Vec<u8>) -> Result<(), errors::Error> {
+    if key.len() < 32 { return Err(errors::new("csrf: key must be at least 32 bytes")) }
+    Ok(())
+}
+
+fn split_token(token: String) -> Result<(String, String), errors::Error> {
+    if token.byte_len() > 512 { return Err(errors::new("csrf: token exceeds size limit")) }
+    let Some((nonce, tag)) = token.split_once(".") else {
+        return Err(errors::new("csrf: token missing separator"))
+    }
+    if nonce == "" || tag == "" { return Err(errors::new("csrf: token has empty component")) }
+    Ok((nonce, tag))
+}
+
+fn is_safe(config: Config, method: String) -> bool {
+    config.safe_methods.any(|m| m.to_lowercase() == method.to_lowercase())
+}
+
+fn header(request: http::Request, name: String) -> String {
+    let wanted = name.to_lowercase()
+    let mut found = ""
+    for (key, value) in request.headers {
+        if key.to_lowercase() == wanted { found = value }
+    }
+    found
+}
+
+fn trim_slash(text: String) -> String { if text.ends_with("/") { text.substring(0, text.byte_len() - 1) } else { text } }
+
+fn host_of(origin: String) -> String {
+    let mut host = match origin.split_once("://") {
+        Some((_, rest)) => rest
+        None => origin
+    }
+    for stop in #["/", "?", "#"] {
+        if let Some((head, _)) = host.split_once(stop) { host = head }
+    }
+    host
+}
+
+fn origin_of(referer: String) -> String {
+    match referer.split_once("://") {
+        Some((scheme, _)) => f"{scheme}://{host_of(referer)}"
+        None => ""
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{errors, http}
+    use super::{Config, extract_token, issue_token, verify_token}
+
+    #[test]
+    fn a_token_verifies_against_itself_under_its_key_only() -> Result<(), errors::Error> {
+        let key: Vec<u8> = #[3; 32]
+        let token = issue_token(key)?
+        assert_eq(token.split(".").len(), 2)
+        assert(verify_token(token, token, key).is_ok())
+        assert(verify_token(token, token, #[4; 32]).is_err())
+        assert(verify_token(token, issue_token(key)?, key).is_err())
+        Ok(())
+    }
+
+    #[test]
+    fn a_short_key_is_refused() {
+        assert(issue_token(#[1; 16]).is_err())
+    }
+
+    #[test]
+    fn a_form_that_sends_a_file_carries_its_token_as_a_field() {
+        let config = Config { key: #[3; 32] }
+        let body = "--XX\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\nabc.def\r\n--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nhello\r\n--XX--\r\n"
+        let mut r = http::Request { method: "POST", path: "/" }
+        r.headers = #[("Content-Type", "multipart/form-data; boundary=XX")]
+        r.raw_body = body.bytes()
+        assert_eq(extract_token(r, config), Some("abc.def"))
+        r.raw_body = "--XX--\r\n".bytes()
+        assert_eq(extract_token(r, config), None)
+    }
+}

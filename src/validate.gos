@@ -1,0 +1,192 @@
+// Field validation: a type implements `Validate`, and its `validate` collects
+// a `FieldError` per broken rule into `Errors`, keyed by the field's dotted
+// path, so a handler answers every problem with a request at once.
+//
+//     use web::validate
+//
+//     struct Signup { name: String  age: i64 }
+//
+//     impl validate::Validate for Signup {
+//         fn validate(&self) -> Result<(), validate::Errors> {
+//             let mut errors = validate::Errors::new()
+//             if self.name == "" {
+//                 errors.add("name", validate::FieldError::new("name", "must not be empty", "required"))
+//             }
+//             errors.into_result()
+//         }
+//     }
+use std::collections::BTreeMap
+
+/// A type whose values can be checked field by field.
+pub trait Validate {
+    fn validate(&self) -> Result<(), Errors>
+}
+
+/// One broken rule: the field's dotted path, what is wrong, and a stable code
+/// a client can match on.
+pub struct FieldError {
+    pub path: String
+    pub message: String
+    pub code: String
+
+    /// The error for `path`.
+    pub fn new(path: String, message: String, code: String) -> FieldError {
+        FieldError { path, message, code }
+    }
+}
+
+/// The errors of one validation, by field, each field's in the order added.
+pub struct Errors {
+    by_field: BTreeMap<String, Vec<FieldError>> = BTreeMap::new()
+
+    /// No errors.
+    pub fn new() -> Errors { Errors {} }
+
+    /// Records `error` against `field`.
+    pub fn add(&mut self, field: String, error: FieldError) {
+        let mut errors = match self.by_field.get(field) {
+            Some(errors) => errors
+            None => #[]
+        }
+        errors.push(error)
+        let _ = self.by_field.insert(field, errors)
+    }
+
+    /// Records each of `other`'s errors with `prefix.` before its field, for
+    /// a nested value's validation.
+    pub fn merge_with_prefix(&mut self, prefix: String, other: Errors) {
+        for (field, errors) in other.by_field {
+            let path = if prefix == "" { field } else { f"{prefix}.{field}" }
+            for error in errors { self.add(path, error) }
+        }
+    }
+
+    /// Whether nothing was recorded.
+    pub fn is_empty(&self) -> bool { self.by_field.is_empty() }
+
+    /// How many errors were recorded, over every field.
+    pub fn len(&self) -> i64 { self.by_field.values().map(|errors| errors.len()).sum() }
+
+    /// How many errors `field` has.
+    pub fn count(&self, field: String) -> i64 {
+        match self.by_field.get(field) {
+            Some(errors) => errors.len()
+            None => 0
+        }
+    }
+
+    /// The errors of `field`, in the order added.
+    pub fn of(&self, field: String) -> Vec<FieldError> {
+        match self.by_field.get(field) {
+            Some(errors) => errors
+            None => #[]
+        }
+    }
+
+    /// The fields that have errors, in order.
+    pub fn fields(&self) -> Vec<String> { self.by_field.keys() }
+
+    /// The messages of `field`, joined by `; `.
+    pub fn get(&self, field: String) -> String {
+        self.of(field).map(|e| e.message).join("; ")
+    }
+
+    /// Every error as `field: message`, by field, joined by `; `.
+    pub fn collect(&self) -> String {
+        let mut parts: Vec<String> = #[]
+        for (field, errors) in self.by_field {
+            for error in errors { parts.push(f"{field}: {error.message}") }
+        }
+        parts.join("; ")
+    }
+
+    /// `Ok` when nothing was recorded, else `Err` of these errors.
+    pub fn into_result(self) -> Result<(), Errors> {
+        if self.is_empty() { Ok(()) } else { Err(self) }
+    }
+}
+
+/// What a password must hold. The defaults follow NIST SP 800-63B, which
+/// weighs length over character classes; each class is required only when
+/// set.
+#[derive(Debug, PartialEq)]
+pub struct PasswordRules {
+    /// The fewest characters, counted as Unicode scalars.
+    pub min_len: i64 = 10
+    /// The most characters, which bounds the work a password hash does.
+    pub max_len: i64 = 128
+    pub digit: bool = false
+    /// A character that is neither a letter, a digit, nor a space.
+    pub symbol: bool = false
+    pub upper: bool = false
+    pub lower: bool = false
+    /// Passwords refused outright, compared without case: the site's name,
+    /// the most common passwords.
+    pub refused: Vec<String> = #[]
+}
+
+/// The rules `password` breaks, each an error on `field` with a stable code:
+/// `min_len`, `max_len`, `digit`, `symbol`, `upper`, `lower`, or `refused`.
+pub fn password(field: String, password: String, rules: PasswordRules) -> Errors {
+    let mut errors = Errors::new()
+    let add = |code: String, message: String| errors.add(field, FieldError::new(field, message, code))
+    let length = password.len()
+    if length < rules.min_len {
+        add("min_len", f"must be at least {rules.min_len} characters")
+    }
+    if length > rules.max_len {
+        add("max_len", f"must be at most {rules.max_len} characters")
+    }
+    if rules.digit && !password.chars().any(|c| c.is_ascii_digit()) {
+        add("digit", "must contain a digit")
+    }
+    if rules.symbol && !password.chars().any(|c| !c.is_alphanumeric() && !c.is_whitespace()) {
+        add("symbol", "must contain a character that is not a letter or a digit")
+    }
+    if rules.upper && !password.chars().any(|c| c.is_uppercase()) {
+        add("upper", "must contain an uppercase letter")
+    }
+    if rules.lower && !password.chars().any(|c| c.is_lowercase()) {
+        add("lower", "must contain a lowercase letter")
+    }
+    let folded = password.to_lowercase()
+    if rules.refused.any(|r| r.to_lowercase() == folded) {
+        add("refused", "is too easy to guess")
+    }
+    errors
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Errors, FieldError, PasswordRules, password}
+
+    #[test]
+    fn errors_group_by_field_in_field_order_and_nest_under_a_prefix() {
+        let mut inner = Errors::new()
+        inner.add("name", FieldError::new("name", "must not be empty", "required"))
+        inner.add("name", FieldError::new("name", "too short", "min_len"))
+        inner.add("age", FieldError::new("age", "must be >= 0", "min"))
+        assert_eq(inner.len(), 3)
+        assert_eq(inner.count("name"), 2)
+        assert_eq(inner.get("name"), "must not be empty; too short")
+        assert_eq(inner.collect(), "age: must be >= 0; name: must not be empty; name: too short")
+        let mut outer = Errors::new()
+        outer.merge_with_prefix("signup", inner)
+        assert_eq(outer.fields(), #["signup.age", "signup.name"])
+        assert(outer.into_result().is_err())
+        assert(Errors::new().into_result().is_ok())
+    }
+
+    #[test]
+    fn a_password_breaks_only_the_rules_that_are_set() {
+        assert(password("pw", "correct horse", PasswordRules {}).is_empty())
+        assert_eq(password("pw", "short", PasswordRules {}).of("pw").map(|e| e.code), #["min_len"])
+        let strict = PasswordRules { digit: true, symbol: true, upper: true, lower: true }
+        let codes = password("pw", "alllowercase", strict).of("pw").map(|e| e.code)
+        assert_eq(codes, #["digit", "symbol", "upper"])
+        assert(password("pw", "Lower-case-9", strict).is_empty())
+        let common = PasswordRules { refused: #["Password123"] }
+        assert_eq(password("pw", "password123", common).of("pw").map(|e| e.code), #["refused"])
+        assert_eq(password("pw", "x".repeat(129), PasswordRules {}).of("pw").map(|e| e.code), #["max_len"])
+    }
+}
