@@ -19,7 +19,7 @@
 )]
 
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
@@ -605,9 +605,10 @@ pub struct ClientResponse {
     pub body: Vec<u8>,
 }
 
-/// HTTP/3 client: a `quinn::Endpoint` on an ephemeral UDP port, driven by the
-/// shared runtime, and the deadline each request runs under. Cloning is O(1):
-/// the endpoint stays `Arc`-shared until the last clone is dropped.
+/// HTTP/3 client: a `quinn::Endpoint` on an ephemeral UDP port for each address
+/// family the host can bind, driven by the shared runtime, and the deadline each
+/// request runs under. Cloning is O(1): the endpoints stay `Arc`-shared until the
+/// last clone is dropped.
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<ClientInner>,
@@ -618,8 +619,31 @@ pub struct Client {
 /// the response, unless the client is given another deadline.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a connection to a host's first address family runs before one to
+/// its other family starts alongside it (RFC 8305's connection attempt delay,
+/// and Go's dialer fallback delay).
+const FAMILY_FALLBACK_DELAY: Duration = Duration::from_millis(300);
+
+/// A client endpoint per address family; at least one is present.
+#[derive(Clone)]
+struct Endpoints {
+    v4: Option<quinn::Endpoint>,
+    v6: Option<quinn::Endpoint>,
+}
+
+impl Endpoints {
+    /// The endpoint that sends to `addr`, if this host could bind its family.
+    fn for_addr(&self, addr: SocketAddr) -> Option<&quinn::Endpoint> {
+        if addr.is_ipv6() {
+            self.v6.as_ref()
+        } else {
+            self.v4.as_ref()
+        }
+    }
+}
+
 struct ClientInner {
-    endpoint: quinn::Endpoint,
+    endpoints: Endpoints,
 }
 
 impl Client {
@@ -640,9 +664,9 @@ impl Client {
         install_ring_provider();
         // `quinn::Endpoint::client` spawns its driver task, so it runs on the
         // shared runtime.
-        let endpoint = run(async move { build_endpoint(skip_verify) })??;
+        let endpoints = run(async move { build_endpoints(skip_verify) })??;
         Ok(Self {
-            inner: Arc::new(ClientInner { endpoint }),
+            inner: Arc::new(ClientInner { endpoints }),
             timeout: DEFAULT_REQUEST_TIMEOUT,
         })
     }
@@ -673,10 +697,10 @@ impl Client {
             .map_err(|e| H3Error::Protocol(format!("bad method: {e}")))?;
         let body_owned = body.map(Bytes::copy_from_slice);
         let headers_owned = headers.to_vec();
-        let endpoint = self.inner.endpoint.clone();
+        let endpoints = self.inner.endpoints.clone();
         let timeout = self.timeout;
         let target = url.to_string();
-        let exchange = do_request_async(endpoint, method, parsed, body_owned, headers_owned);
+        let exchange = do_request_async(endpoints, method, parsed, body_owned, headers_owned);
         run(async move {
             tokio::time::timeout(timeout, exchange)
                 .await
@@ -725,7 +749,7 @@ fn parse_url(url: &str) -> Result<ParsedUrl, H3Error> {
     })
 }
 
-fn build_endpoint(skip_verify: bool) -> Result<quinn::Endpoint, H3Error> {
+fn build_endpoints(skip_verify: bool) -> Result<Endpoints, H3Error> {
     let mut client_config = if skip_verify {
         let crypto = rustls::ClientConfig::builder()
             .dangerous()
@@ -755,13 +779,98 @@ fn build_endpoint(skip_verify: bool) -> Result<quinn::Endpoint, H3Error> {
             .map_err(|e| H3Error::Quic(format!("client idle timeout: {e}")))?,
     ));
     client_config.transport_config(Arc::new(transport));
-    let bind: SocketAddr = "0.0.0.0:0"
-        .parse()
-        .map_err(|e| H3Error::Io(format!("bind: {e}")))?;
-    let mut endpoint =
-        quinn::Endpoint::client(bind).map_err(|e| H3Error::Io(format!("endpoint: {e}")))?;
-    endpoint.set_default_client_config(client_config);
-    Ok(endpoint)
+    let bind = |addr: SocketAddr| {
+        quinn::Endpoint::client(addr).map(|mut endpoint| {
+            endpoint.set_default_client_config(client_config.clone());
+            endpoint
+        })
+    };
+    // A host without IPv6 (or without IPv4) still reaches the other family.
+    match (
+        bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))),
+        bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))),
+    ) {
+        (Err(e), Err(_)) => Err(H3Error::Io(format!("endpoint: {e}"))),
+        (v4, v6) => Ok(Endpoints {
+            v4: v4.ok(),
+            v6: v6.ok(),
+        }),
+    }
+}
+
+/// Connects to the first of `addrs` that answers. As in RFC 8305, the addresses
+/// of the first one's family are tried in turn, and those of the other family
+/// start after `FAMILY_FALLBACK_DELAY`, or at once if the first family fails.
+async fn connect(
+    endpoints: &Endpoints,
+    addrs: Vec<SocketAddr>,
+    server_name: &str,
+) -> Result<quinn::Connection, H3Error> {
+    let addrs: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter(|a| endpoints.for_addr(*a).is_some())
+        .collect();
+    let first_v6 = addrs
+        .first()
+        .ok_or_else(|| H3Error::Io(format!("no reachable address for {server_name}")))?
+        .is_ipv6();
+    let (primary, fallback): (Vec<_>, Vec<_>) =
+        addrs.into_iter().partition(|a| a.is_ipv6() == first_v6);
+    if fallback.is_empty() {
+        return connect_in_turn(endpoints, primary, server_name).await;
+    }
+    let (primary_failed, primary_failure) = tokio::sync::oneshot::channel::<()>();
+    let primary = async {
+        let answer = connect_in_turn(endpoints, primary, server_name).await;
+        if answer.is_err() {
+            let _ = primary_failed.send(());
+        }
+        answer
+    };
+    let fallback = async {
+        tokio::select! {
+            () = tokio::time::sleep(FAMILY_FALLBACK_DELAY) => {}
+            _ = primary_failure => {}
+        }
+        connect_in_turn(endpoints, fallback, server_name).await
+    };
+    tokio::pin!(primary, fallback);
+    // When both families fail, the error reported is the first family's.
+    tokio::select! {
+        answer = &mut primary => match answer {
+            Ok(conn) => Ok(conn),
+            Err(e) => fallback.await.map_err(|_| e),
+        },
+        answer = &mut fallback => match answer {
+            Ok(conn) => Ok(conn),
+            Err(_) => primary.await,
+        },
+    }
+}
+
+/// Connects to each of `addrs` in order until one completes its handshake.
+async fn connect_in_turn(
+    endpoints: &Endpoints,
+    addrs: Vec<SocketAddr>,
+    server_name: &str,
+) -> Result<quinn::Connection, H3Error> {
+    let mut last_err = H3Error::Io(format!("no reachable address for {server_name}"));
+    for addr in addrs {
+        let Some(endpoint) = endpoints.for_addr(addr) else {
+            continue;
+        };
+        let attempt = match endpoint.connect(addr, server_name) {
+            Ok(connecting) => connecting
+                .await
+                .map_err(|e| H3Error::Quic(format!("handshake with {addr}: {e}"))),
+            Err(e) => Err(H3Error::Quic(format!("connect to {addr}: {e}"))),
+        };
+        match attempt {
+            Ok(conn) => return Ok(conn),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
 fn quic_client_config_from_rustls(
@@ -826,7 +935,7 @@ impl rustls::client::danger::ServerCertVerifier for SkipVerify {
 }
 
 async fn do_request_async(
-    endpoint: quinn::Endpoint,
+    endpoints: Endpoints,
     method: ::http::Method,
     url: ParsedUrl,
     body: Option<Bytes>,
@@ -840,16 +949,11 @@ async fn do_request_async(
             "request body exceeds {MAX_BUFFERED_BODY_BYTES}-byte cap"
         )));
     }
-    let socket = tokio::net::lookup_host((url.host.as_str(), url.port))
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((url.host.as_str(), url.port))
         .await
         .map_err(|e| H3Error::Io(format!("dns: {e}")))?
-        .next()
-        .ok_or_else(|| H3Error::Io(format!("no addr for {}", url.host)))?;
-    let conn = endpoint
-        .connect(socket, &url.host)
-        .map_err(|e| H3Error::Quic(format!("connect: {e}")))?
-        .await
-        .map_err(|e| H3Error::Quic(format!("handshake: {e}")))?;
+        .collect();
+    let conn = connect(&endpoints, addrs, &url.host).await?;
     let _close = CloseOnDrop(conn.clone());
     let h3_conn = h3_quinn::Connection::new(conn);
     let mut h3_builder = h3::client::builder();
@@ -1033,6 +1137,50 @@ mod tests {
 
         assert!(parse_url("http://example.com/").is_err());
         assert!(parse_url("https://exa mple.com/").is_err());
+    }
+
+    #[test]
+    fn a_request_reaches_a_server_on_an_ipv6_address() {
+        let (cert, key) = make_cert();
+        let server =
+            Arc::new(listen("[::1]:0", &cert, &key, ServerConfig::default()).expect("listen"));
+        let url = format!("https://[::1]:{}/six", server.local_addr().port());
+        let serving = Arc::clone(&server);
+        let answering = std::thread::spawn(move || {
+            let exchange = serving.accept().expect("a request");
+            let _ = exchange.respond.send(H3Response {
+                status: 200,
+                headers: Vec::new(),
+                body: exchange.request.path.into_bytes(),
+            });
+        });
+        let client = Client::insecure().expect("client");
+        let resp = client.request("GET", &url, None, &[]).expect("request");
+        answering.join().expect("the answering thread");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"/six");
+        server.close();
+    }
+
+    #[test]
+    fn a_host_whose_first_family_never_answers_is_reached_through_its_other_family() {
+        let (cert, key) = make_cert();
+        let server = listen("127.0.0.1:0", &cert, &key, ServerConfig::default()).expect("listen");
+        let silent = std::net::UdpSocket::bind("[::1]:0").expect("a silent IPv6 socket");
+        let addrs = vec![
+            silent.local_addr().expect("silent address"),
+            server.local_addr(),
+        ];
+        let reached = run(async move {
+            let endpoints = build_endpoints(true)?;
+            connect(&endpoints, addrs, "localhost")
+                .await
+                .map(|conn| conn.remote_address())
+        })
+        .expect("the runtime")
+        .expect("a connection");
+        assert_eq!(reached, server.local_addr());
+        server.close();
     }
 
     #[test]

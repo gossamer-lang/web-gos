@@ -30,8 +30,8 @@ jobs:
           curl -fsSL "https://raw.githubusercontent.com/${GOSSAMER_REPO}/main/scripts/install.sh" | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: gos --version
-      - name: Fetch the dependencies
-        run: gos fetch
+      - name: Fetch the dependencies of the library, the examples and the parity program
+        run: for dir in . examples/*/ tests/parity; do (cd "$dir" && gos fetch); done
       - name: Format and lint
         run: ./quick-check.sh
 
@@ -57,8 +57,8 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@1.95.0
       - run: gos --version
-      - name: Fetch the dependencies
-        run: gos fetch
+      - name: Fetch the dependencies of the library, the examples and the parity program
+        run: for dir in . examples/*/ tests/parity; do (cd "$dir" && gos fetch); done
       - name: Test
         run: gos test .
       - name: Tier parity (VM, JIT, debug and release native)
@@ -110,8 +110,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: gos --version
-      - name: Fetch the dependencies
-        run: gos fetch
+      - name: Fetch the dependencies of the library, the examples and the parity program
+        run: for dir in . examples/*/ tests/parity; do (cd "$dir" && gos fetch); done
       - name: Format, Clippy and tests of the binding crate
         run: tools/check-rust.sh
       - name: Library tests
