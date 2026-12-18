@@ -42,6 +42,16 @@ pub mod crypto {
     pub mod hmac {
         use hmac::Mac;
 
+        /// The HMAC-SHA-1 of `message` under `key`.
+        #[must_use]
+        pub fn sha1_mac(key: &[u8], message: &[u8]) -> [u8; 20] {
+            // HMAC takes a key of any length, so construction cannot fail.
+            let mut mac = <hmac::Hmac<sha1::Sha1>>::new_from_slice(key)
+                .unwrap_or_else(|_| unreachable!("HMAC accepts every key length"));
+            mac.update(message);
+            mac.finalize().into_bytes().into()
+        }
+
         /// The HMAC-SHA-256 of `message` under `key`.
         #[must_use]
         pub fn sha256_mac(key: &[u8], message: &[u8]) -> [u8; 32] {

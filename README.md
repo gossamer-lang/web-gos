@@ -15,6 +15,10 @@ checks. This library adds the rest:
 | `web::session` | Sessions in a cookie, either signed (readable but tamper-proof) or encrypted with AES-256-GCM, or stored on the server with a signed id in the cookie |
 | `web::csrf` | Cross-site request forgery protection: a signed double-submit token and an origin check |
 | `web::jwt` | JSON Web Tokens: HS256/384/512, ES256, and EdDSA, with expiry, issuer, and audience checks |
+| `web::jwks` | JSON Web Key Sets: an identity provider's public keys, fetched and refreshed, and tokens checked against the key their `kid` names |
+| `web::oidc` | Signing in with another site: OpenID Connect discovery, the authorization code flow with PKCE, and ID token checks |
+| `web::totp` | One-time codes from authenticator apps (RFC 6238), and the `otpauth://` link they scan |
+| `web::qr` | QR codes as inline SVG |
 | `web::validate` | Field validation that reports every problem at once, including in nested structs, and a password rule |
 | `web::form` | HTML forms parsed into a struct, with the submitted values and per-field errors kept so the form can be shown again |
 | `web::mail` | Email: an SMTP sender (STARTTLS or implicit TLS, `AUTH` only over TLS, protected against header injection), and console and folder mailers for development |
@@ -37,15 +41,16 @@ capture the pool, the cache, and the configuration.
 
 ```toml
 [dependencies]
-"github.com/gossamer-lang/web-gos" = { git = "https://github.com/gossamer-lang/web-gos", tag = "v0.1.0" }
+"github.com/gossamer-lang/web-gos" = { git = "https://github.com/gossamer-lang/web-gos", tag = "v0.2.0" }
 ```
 
-The package includes a Rust binding for JWT signatures, which `gos` builds with
+The package includes a Rust binding for JWT signatures, JSON Web Keys, the
+HMAC-SHA-1 authenticator apps use, and QR codes, which `gos` builds with
 Cargo the first time a program uses it. `web::h3` needs a QUIC stack, so it is
 only built when you enable the `h3` feature:
 
 ```toml
-"github.com/gossamer-lang/web-gos" = { git = "https://github.com/gossamer-lang/web-gos", tag = "v0.1.0", features = ["h3"] }
+"github.com/gossamer-lang/web-gos" = { git = "https://github.com/gossamer-lang/web-gos", tag = "v0.2.0", features = ["h3"] }
 ```
 
 ## Use

@@ -1,0 +1,28 @@
+// QR codes, drawn as SVG small enough to put inline in a page, such as the
+// `otpauth://` link an authenticator app scans (`web::totp::uri`).
+//
+//     use web::qr
+//
+//     let image = qr::svg(link)?   // `<svg ...>...</svg>`, 200 pixels square
+use {std::errors, web_native}
+
+/// `text` as a QR code in SVG, `size` pixels square, with error correction
+/// level M and the four-module light border scanners need. The SVG has no
+/// XML declaration, so it can go straight into HTML.
+pub fn svg(text: String, size: i64 = 200) -> Result<String, errors::Error> {
+    web_native::qr_svg(text, size).map_err(|e| errors::new(e))
+}
+
+#[cfg(test)]
+mod tests {
+    use {std::errors, super::svg}
+
+    #[test]
+    fn a_link_becomes_an_inline_svg() -> Result<(), errors::Error> {
+        let image = svg("otpauth://totp/Example:ada?secret=JBSWY3DPEHPK3PXP")?
+        assert(image.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\""), image)
+        assert(image.ends_with("</svg>"), image)
+        assert(svg("x", size: 0).is_err())
+        Ok(())
+    }
+}

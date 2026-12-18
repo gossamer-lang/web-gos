@@ -1,0 +1,147 @@
+// One-time passwords from authenticator apps (TOTP, RFC 6238): six digits
+// that change every 30 seconds, computed from a secret the app and the site
+// both keep.
+//
+//     use web::totp
+//
+//     let secret = totp::new_secret()?
+//     let link = totp::uri(secret, issuer: "Example", account: "ada@example.com")
+//     // show `link` as a QR code (`web::qr::svg(link)`); later, at sign-in:
+//     if let Some(step) = totp::verify(secret, code, time::now() / 1000) { .. }
+//
+// The parameters are the ones every authenticator app supports: HMAC-SHA-1,
+// six digits, and a 30-second period. `verify` returns the time step a code
+// matched; store it, and refuse a later code whose step is not greater, so a
+// code seen once cannot be used again.
+use {
+    std::{errors, net::url}
+    std::crypto::{rand, subtle}
+    std::encoding::base32
+    web_native
+}
+
+/// How many seconds each code lasts.
+pub const PERIOD_SECS: i64 = 30
+
+/// How many digits a code has.
+pub const DIGITS: i64 = 6
+
+/// How many steps before and after the current one `verify` accepts, for a
+/// phone clock that is slightly off.
+pub const SKEW_STEPS: i64 = 1
+
+/// A new random secret, as the base32 text apps accept (32 characters, 160
+/// bits, as RFC 4226 recommends).
+pub fn new_secret() -> Result<String, errors::Error> {
+    Ok(base32::encode(rand::bytes(20)?).trim_end_matches('='))
+}
+
+/// The code for `secret` at time step `step` (`unix_secs / PERIOD_SECS`).
+pub fn code_at(secret: String, step: i64) -> Result<String, errors::Error> {
+    let key = decode_secret(secret)?
+    let mut counter: Vec<u8> = #[0; 8]
+    for i in 0..8 {
+        counter[7 - i] = ((step >> (8 * i)) & 0xff) as u8
+    }
+    let mac = web_native::hmac_sha1(key, counter)
+    let offset = (mac[19] & 0x0f) as i64
+    let binary = ((mac[offset] & 0x7f) as i64) << 24 | (mac[offset + 1] as i64) << 16 | (mac[offset + 2] as i64) << 8 | (mac[offset + 3] as i64)
+    Ok(format("{:06}", binary % 1_000_000))
+}
+
+/// The current code for `secret` at `unix_secs`.
+pub fn code(secret: String, unix_secs: i64) -> Result<String, errors::Error> {
+    code_at(secret, unix_secs / PERIOD_SECS)
+}
+
+/// The time step `code` matches for `secret` at `unix_secs`, within
+/// `SKEW_STEPS` either side; `None` if it matches none, or `secret` is not
+/// valid base32. Codes are compared in constant time.
+pub fn verify(secret: String, code: String, unix_secs: i64) -> Option<i64> {
+    let typed = code.replace(" ", "")
+    if typed.len() != DIGITS || !typed.chars().all(|c| c.is_ascii_digit()) {
+        return None
+    }
+    let now = unix_secs / PERIOD_SECS
+    let mut matched: Option<i64> = None
+    for step in (now - SKEW_STEPS)..=(now + SKEW_STEPS) {
+        let expected = code_at(secret, step).ok()?
+        if subtle::constant_time_eq(typed.bytes(), expected.bytes()) && matched.is_none() {
+            matched = Some(step)
+        }
+    }
+    matched
+}
+
+/// The `otpauth://` link authenticator apps read from a QR code, naming the
+/// site (`issuer`) and the account.
+pub fn uri(secret: String, issuer: String, account: String) -> String {
+    let label = url::path_escape(f"{issuer}:{account}")
+    f"otpauth://totp/{label}?secret={secret}&issuer={url::query_escape(issuer)}&algorithm=SHA1&digits={DIGITS}&period={PERIOD_SECS}"
+}
+
+/// `secret` as bytes: base32, any case, with or without spaces and padding.
+fn decode_secret(secret: String) -> Result<Vec<u8>, errors::Error> {
+    let mut text = secret.replace(" ", "").to_uppercase().trim_end_matches('=')
+    while text.byte_len() % 8 != 0 {
+        text += "="
+    }
+    base32::decode(text).map_err(|e| errors::wrap(e, "totp: the secret is not base32"))
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        std::errors
+        std::encoding::base32
+        super::{code, code_at, new_secret, uri, verify}
+    }
+
+    // The RFC 6238 appendix B secret: the ASCII "12345678901234567890".
+    fn rfc_secret() -> String {
+        base32::encode("12345678901234567890".bytes())
+    }
+
+    #[test]
+    fn codes_match_the_rfc_6238_sha1_vectors() -> Result<(), errors::Error> {
+        let secret = rfc_secret()
+        // RFC 6238 gives eight digits; the last six are the six-digit code.
+        assert_eq(code(secret, 59)?, "287082")
+        assert_eq(code(secret, 1_111_111_109)?, "081804")
+        assert_eq(code(secret, 1_111_111_111)?, "050471")
+        assert_eq(code(secret, 1_234_567_890)?, "005924")
+        assert_eq(code(secret, 2_000_000_000)?, "279037")
+        assert_eq(code(secret, 20_000_000_000)?, "353130")
+        Ok(())
+    }
+
+    #[test]
+    fn verify_returns_the_step_within_one_step_of_now() -> Result<(), errors::Error> {
+        let secret = rfc_secret()
+        let now = 1_234_567_890
+        let step = now / 30
+        assert_eq(verify(secret, code_at(secret, step)?, now), Some(step))
+        assert_eq(verify(secret, code_at(secret, step - 1)?, now), Some(step - 1))
+        assert_eq(verify(secret, code_at(secret, step + 1)?, now), Some(step + 1))
+        assert_eq(verify(secret, code_at(secret, step - 2)?, now), None)
+        assert_eq(verify(secret, "12345", now), None)
+        assert_eq(verify(secret, "abcdef", now), None)
+        let spaced = code_at(secret, step)?
+        assert_eq(verify(secret, f"{spaced.substring(0, 3)} {spaced.substring(3, 6)}", now), Some(step))
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_secret_is_32_base32_characters_and_round_trips() -> Result<(), errors::Error> {
+        let secret = new_secret()?
+        assert_eq(secret.len(), 32)
+        assert(code(secret.to_lowercase(), 0)? == code(secret, 0)?)
+        Ok(())
+    }
+
+    #[test]
+    fn the_uri_names_the_issuer_and_account() {
+        let link = uri("JBSWY3DPEHPK3PXP", "Example Co", "ada@example.com")
+        assert(link.starts_with("otpauth://totp/Example%20Co:ada@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Example+Co"), link)
+    }
+}

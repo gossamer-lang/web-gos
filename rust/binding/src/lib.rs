@@ -1,10 +1,13 @@
 //! The native half of `web`: JSON Web Token signing and verification over
 //! the RustCrypto and `ring` primitives, with claims crossing as JSON text,
-//! and, with the `h3` feature, HTTP/3 servers and clients.
+//! JSON Web Keys, the HMAC-SHA-1 one-time passwords use, QR codes, and, with
+//! the `h3` feature, HTTP/3 servers and clients.
 
 #[cfg(feature = "h3")]
 mod http3;
+mod jwk;
 mod jwt;
+mod qr;
 #[cfg(feature = "h3")]
 mod quic;
 mod support;
@@ -78,7 +81,36 @@ mod native {
         issuer: String,
         audience: String,
     ) -> Result<String, GosError> {
-        jwt::verify_json(&token, &alg, &key, leeway_secs, &issuer, &audience).map_err(gos_error)
+        jwt::verify_json(&token, &alg, &key, leeway_secs, &issuer, &[audience]).map_err(gos_error)
+    }
+
+    /// Like `jwt_verify`, with the token's `aud` required to contain one of
+    /// `audiences` when that list is not empty.
+    pub fn jwt_verify_audiences(
+        token: String,
+        alg: String,
+        key: String,
+        leeway_secs: i64,
+        issuer: String,
+        audiences: Vec<String>,
+    ) -> Result<String, GosError> {
+        jwt::verify_json(&token, &alg, &key, leeway_secs, &issuer, &audiences).map_err(gos_error)
+    }
+
+    /// The SPKI PEM public key of a JSON Web Key.
+    pub fn jwk_to_pem(jwk_json: String) -> Result<String, GosError> {
+        jwk::to_pem(&jwk_json).map_err(gos_error)
+    }
+
+    /// The HMAC-SHA-1 of `message` under `key`, for one-time passwords
+    /// (RFC 4226), which authenticator apps compute with SHA-1.
+    pub fn hmac_sha1(key: Bytes, message: Bytes) -> Bytes {
+        Bytes(support::crypto::hmac::sha1_mac(&key.0, &message.0).to_vec())
+    }
+
+    /// `text` as a QR code drawn in SVG, `size` pixels square.
+    pub fn qr_svg(text: String, size: i64) -> Result<String, GosError> {
+        qr::svg(&text, size).map_err(gos_error)
     }
 
     /// The token's JOSE header as JSON, read without verifying anything.

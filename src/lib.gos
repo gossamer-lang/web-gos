@@ -7,6 +7,11 @@
 //   sessions behind a `Backend`.
 // - `web::csrf`: cross-site request forgery protection.
 // - `web::jwt`: JSON Web Tokens.
+// - `web::jwks`: an identity provider's public keys, and tokens checked
+//   against them.
+// - `web::oidc`: signing in with another site (OpenID Connect, OAuth 2.0).
+// - `web::totp`: one-time codes from authenticator apps.
+// - `web::qr`: QR codes as SVG.
 // - `web::validate`: field validation that reports every problem at once,
 //   and the password rule.
 // - `web::form`: HTML forms bound to a struct, with per-field errors.

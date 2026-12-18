@@ -1,7 +1,7 @@
 [project]
 id = "github.com/gossamer-lang/web-gos"
-version = "0.1.0"
-gossamer-version = "^v0.93.0"
+version = "0.2.0"
+gossamer-version = "^v0.93.2"
 authors = ["Dan Pozmanter"]
 license = "Apache 2.0"
 

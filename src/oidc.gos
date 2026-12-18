@@ -1,0 +1,281 @@
+// Signing in with another site's account: OpenID Connect, and plain OAuth
+// 2.0 for providers without it, through the authorization code flow with
+// PKCE (RFC 6749, RFC 7636, OpenID Connect Core 1.0).
+//
+//     use web::oidc
+//
+//     let p = oidc::discover("https://accounts.google.com")?
+//     let pkce = oidc::pkce()?
+//     let state = oidc::random_token()?
+//     let nonce = oidc::random_token()?
+//     // keep state, nonce and pkce.verifier in the session, then redirect to:
+//     let url = oidc::authorize_url(p, oidc::AuthRequest { client_id, redirect_uri, scopes: #["openid", "email"], state, nonce, code_challenge: pkce.challenge })
+//
+//     // at redirect_uri, after checking `state` against the session:
+//     let tokens = oidc::exchange(p, client, code, redirect_uri, verifier)?
+//     let claims = oidc::verify_id_token(jwks::Remote::new(p.jwks_uri), tokens.id_token, p.issuer, client.id, nonce)?
+//
+// A provider with no OpenID Connect (GitHub) is a `Provider` with its
+// endpoints filled in by hand and no `issuer`; read the user from
+// `userinfo` with the access token.
+use {
+    std::{errors, http, net::url}
+    std::crypto::{rand, sha256, subtle}
+    std::encoding::{base64, json}
+    crate::{base64url, jwks}
+}
+
+/// Where a provider signs users in and issues tokens.
+#[derive(Debug, PartialEq)]
+pub struct Provider {
+    /// The OpenID Connect issuer (`https://accounts.google.com`); "" for a
+    /// plain OAuth 2.0 provider, whose tokens carry no identity.
+    pub issuer: String = ""
+    pub authorization_endpoint: String = ""
+    pub token_endpoint: String = ""
+    /// Where the access token reads the user's details; "" if the provider
+    /// has no such endpoint.
+    pub userinfo_endpoint: String = ""
+    /// The provider's signing keys; "" for a plain OAuth 2.0 provider.
+    pub jwks_uri: String = ""
+    /// How the client proves its secret at the token endpoint:
+    /// `client_secret_basic` (an `Authorization: Basic` header) or
+    /// `client_secret_post` (form fields).
+    pub token_auth: String = "client_secret_basic"
+}
+
+/// A registered client of the provider.
+#[derive(Debug, PartialEq)]
+pub struct Client {
+    pub id: String
+    pub secret: String = ""
+}
+
+/// The parameters of a sign-in redirect.
+#[derive(Debug, PartialEq)]
+pub struct AuthRequest {
+    pub client_id: String
+    /// Where the provider sends the user back; registered with the provider.
+    pub redirect_uri: String
+    pub scopes: Vec<String> = #["openid"]
+    /// A random value the callback compares with the one kept in the
+    /// session, so a callback another site started is refused.
+    pub state: String
+    /// A random value the ID token must carry back; "" for plain OAuth 2.0.
+    pub nonce: String = ""
+    /// The PKCE challenge (`pkce().challenge`).
+    pub code_challenge: String
+}
+
+/// A PKCE pair: the verifier stays on the server until the code is
+/// exchanged, and the challenge goes in the redirect.
+#[derive(Debug, PartialEq)]
+pub struct Pkce {
+    pub verifier: String
+    pub challenge: String
+}
+
+/// The token endpoint's response.
+#[derive(Debug, PartialEq)]
+pub struct Tokens {
+    pub access_token: String = ""
+    pub token_type: String = ""
+    /// The ID token, a JWT naming the user; "" from a plain OAuth 2.0
+    /// provider.
+    pub id_token: String = ""
+    pub refresh_token: String = ""
+    pub expires_in: i64 = 0
+    pub scope: String = ""
+}
+
+struct Discovery {
+    issuer: String = ""
+    authorization_endpoint: String = ""
+    token_endpoint: String = ""
+    userinfo_endpoint: String = ""
+    jwks_uri: String = ""
+    token_endpoint_auth_methods_supported: Vec<String> = #[]
+}
+
+/// The provider whose OpenID Connect configuration is published under
+/// `issuer`. The document must name the same issuer, so a configuration
+/// copied from another provider is refused.
+pub fn discover(issuer: String) -> Result<Provider, errors::Error> {
+    let at = issuer.trim_end_matches('/') + "/.well-known/openid-configuration"
+    let response = http::get(at, #[("Accept", "application/json")]).map_err(|e| errors::wrap(e, f"oidc: fetching {at}"))?
+    if response.status != 200 {
+        return Err(errors::new(f"oidc: fetching {at}: status {response.status}"))
+    }
+    let d = json::decode::<Discovery>(response.body).map_err(|e| errors::wrap(e, at))?
+    if d.issuer != issuer {
+        return Err(errors::new(f"oidc: {at} names the issuer \"{d.issuer}\", not \"{issuer}\""))
+    }
+    if d.authorization_endpoint == "" || d.token_endpoint == "" || d.jwks_uri == "" {
+        return Err(errors::new(f"oidc: {at} lacks an authorization endpoint, token endpoint, or jwks_uri"))
+    }
+    let methods = d.token_endpoint_auth_methods_supported
+    let token_auth = if methods.is_empty() || methods.contains("client_secret_basic") { "client_secret_basic" } else { "client_secret_post" }
+    Ok(Provider {
+        issuer: d.issuer
+        authorization_endpoint: d.authorization_endpoint
+        token_endpoint: d.token_endpoint
+        userinfo_endpoint: d.userinfo_endpoint
+        jwks_uri: d.jwks_uri
+        token_auth
+    })
+}
+
+/// 32 random bytes as URL-safe text, for `state` and `nonce`.
+pub fn random_token() -> Result<String, errors::Error> {
+    Ok(base64url::encode(rand::bytes(32)?))
+}
+
+/// A new PKCE pair, with the S256 challenge.
+pub fn pkce() -> Result<Pkce, errors::Error> {
+    let verifier = random_token()?
+    Ok(Pkce { verifier, challenge: pkce_challenge(verifier) })
+}
+
+/// The S256 challenge for `verifier`.
+pub fn pkce_challenge(verifier: String) -> String {
+    base64url::encode(sha256::digest(verifier.bytes()))
+}
+
+/// The URL to send the user to, to sign in at the provider.
+pub fn authorize_url(p: Provider, req: AuthRequest) -> String {
+    let mut params = #[
+        ("response_type", "code"), ("client_id", req.client_id), ("redirect_uri", req.redirect_uri)
+        ("scope", req.scopes.join(" ")), ("state", req.state)
+        ("code_challenge", req.code_challenge), ("code_challenge_method", "S256")
+    ]
+    if req.nonce != "" {
+        params.push(("nonce", req.nonce))
+    }
+    let sep = if p.authorization_endpoint.contains("?") { "&" } else { "?" }
+    p.authorization_endpoint + sep + form_encode(params)
+}
+
+/// The tokens for the authorization `code` the provider sent to
+/// `redirect_uri`, with the PKCE `code_verifier` kept since the redirect.
+pub fn exchange(p: Provider, client: Client, code: String, redirect_uri: String, code_verifier: String) -> Result<Tokens, errors::Error> {
+    let mut params = #[("grant_type", "authorization_code"), ("code", code), ("redirect_uri", redirect_uri), ("code_verifier", code_verifier)]
+    let mut headers = #[("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")]
+    if p.token_auth == "client_secret_post" {
+        params.push(("client_id", client.id))
+        params.push(("client_secret", client.secret))
+    } else {
+        // RFC 6749 section 2.3.1: each part is form-encoded before joining.
+        let pair = url::query_escape(client.id) + ":" + url::query_escape(client.secret)
+        headers.push(("Authorization", "Basic " + base64::encode(pair.bytes())))
+    }
+    let response = http::request("POST", p.token_endpoint, form_encode(params), headers).map_err(|e| errors::wrap(e, f"oidc: {p.token_endpoint}"))?
+    let body = json::parse(response.body).map_err(|e| errors::wrap(e, f"oidc: {p.token_endpoint}: status {response.status}, not JSON"))?
+    if let Some(error) = json::get(body, "error").and_then(|v| json::as_str(v)) {
+        let detail = json::get(body, "error_description").and_then(|v| json::as_str(v)).unwrap_or("")
+        return Err(errors::new(f"oidc: the token endpoint refused the code: {error} {detail}".trim()))
+    }
+    if response.status != 200 {
+        return Err(errors::new(f"oidc: {p.token_endpoint}: status {response.status}"))
+    }
+    let tokens = json::decode::<Tokens>(response.body)?
+    if tokens.access_token == "" {
+        return Err(errors::new(f"oidc: {p.token_endpoint} returned no access token"))
+    }
+    Ok(tokens)
+}
+
+/// The claims of the ID token `id_token`, after checking its signature
+/// against `keys`, that `issuer` made it for `client_id`, and that it
+/// carries `nonce`.
+pub fn verify_id_token(keys: jwks::Remote, id_token: String, issuer: String, client_id: String, nonce: String, leeway_secs: i64 = 60) -> Result<json::Value, errors::Error> {
+    if id_token == "" {
+        return Err(errors::new("oidc: the provider returned no ID token; ask for the openid scope"))
+    }
+    let expect = jwks::Expect { issuer, audiences: #[client_id], leeway_secs }
+    let claims = json::parse(keys.verify(id_token, expect)?)?
+    let got = json::get(claims, "nonce").and_then(|v| json::as_str(v)).unwrap_or("")
+    if nonce == "" || !subtle::constant_time_eq(got.bytes(), nonce.bytes()) {
+        return Err(errors::new("oidc: the ID token's nonce does not match the sign-in"))
+    }
+    // OpenID Connect Core 3.1.3.7: a token for several audiences names the
+    // client it was issued to in `azp`.
+    if let Some(azp) = json::get(claims, "azp").and_then(|v| json::as_str(v)) && azp != client_id {
+        return Err(errors::new("oidc: the ID token was issued to another client (azp)"))
+    }
+    if json::get(claims, "sub").and_then(|v| json::as_str(v)).unwrap_or("") == "" {
+        return Err(errors::new("oidc: the ID token has no sub"))
+    }
+    Ok(claims)
+}
+
+/// The user's details from the provider's userinfo endpoint, read with the
+/// access token.
+pub fn userinfo(p: Provider, access_token: String) -> Result<json::Value, errors::Error> {
+    if p.userinfo_endpoint == "" {
+        return Err(errors::new("oidc: the provider has no userinfo endpoint"))
+    }
+    // Some APIs (GitHub's) refuse a request without a User-Agent.
+    let headers = #[("Authorization", "Bearer " + access_token), ("Accept", "application/json"), ("User-Agent", "web-gos")]
+    let response = http::get(p.userinfo_endpoint, headers).map_err(|e| errors::wrap(e, f"oidc: {p.userinfo_endpoint}"))?
+    if response.status != 200 {
+        return Err(errors::new(f"oidc: {p.userinfo_endpoint}: status {response.status}"))
+    }
+    json::parse(response.body).map_err(|e| errors::wrap(e, f"oidc: {p.userinfo_endpoint}"))
+}
+
+/// `params` as `application/x-www-form-urlencoded` text.
+pub fn form_encode(params: Vec<(String, String)>) -> String {
+    params.map(|(k, v)| url::query_escape(k) + "=" + url::query_escape(v)).join("&")
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        std::errors
+        std::encoding::json
+        super::{AuthRequest, Provider, authorize_url, form_encode, pkce, pkce_challenge, verify_id_token}
+        crate::{jwks, jwt}
+    }
+
+    const PRIVATE_PEM: String = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g\n-----END PRIVATE KEY-----\n"
+    const SET: String = "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\"}]}"
+
+    #[test]
+    fn the_pkce_challenge_matches_rfc_7636_appendix_b() {
+        assert_eq(pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+    }
+
+    #[test]
+    fn a_pkce_pair_has_a_43_character_verifier() -> Result<(), errors::Error> {
+        let p = pkce()?
+        assert_eq(p.verifier.len(), 43)
+        assert_eq(p.challenge, pkce_challenge(p.verifier))
+        Ok(())
+    }
+
+    #[test]
+    fn the_authorize_url_carries_every_parameter() {
+        let p = Provider { authorization_endpoint: "https://idp.test/authorize" }
+        let link = authorize_url(p, AuthRequest { client_id: "app", redirect_uri: "https://site.test/cb", scopes: #["openid", "email"], state: "s1", nonce: "n1", code_challenge: "c1" })
+        assert_eq(link, "https://idp.test/authorize?response_type=code&client_id=app&redirect_uri=https%3A%2F%2Fsite.test%2Fcb&scope=openid+email&state=s1&code_challenge=c1&code_challenge_method=S256&nonce=n1")
+    }
+
+    #[test]
+    fn form_encoding_escapes_reserved_characters() {
+        assert_eq(form_encode(#[("a b", "c&d=e")]), "a+b=c%26d%3De")
+    }
+
+    #[test]
+    fn an_id_token_needs_its_issuer_audience_and_nonce() -> Result<(), errors::Error> {
+        let keys = jwks::Remote::with_keys("https://idp.test/jwks", jwks::KeySet::parse(SET)?, 300)
+        let good = jwt::sign_eddsa("{\"iss\":\"https://idp.test\",\"aud\":\"app\",\"sub\":\"u1\",\"nonce\":\"n1\",\"exp\":4102444800}", PRIVATE_PEM)?
+        let claims = verify_id_token(keys, good, "https://idp.test", "app", "n1")?
+        assert_eq(json::get(claims, "sub").and_then(|v| json::as_str(v)), Some("u1"))
+        assert(verify_id_token(keys, good, "https://idp.test", "app", "n2").is_err())
+        assert(verify_id_token(keys, good, "https://idp.test", "other", "n1").is_err())
+        assert(verify_id_token(keys, good, "https://other.test", "app", "n1").is_err())
+        let foreign = jwt::sign_eddsa("{\"iss\":\"https://idp.test\",\"aud\":[\"app\",\"x\"],\"azp\":\"x\",\"sub\":\"u1\",\"nonce\":\"n1\",\"exp\":4102444800}", PRIVATE_PEM)?
+        assert(verify_id_token(keys, foreign, "https://idp.test", "app", "n1").is_err())
+        Ok(())
+    }
+}

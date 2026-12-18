@@ -381,8 +381,8 @@ pub struct VerifyOpts {
     pub leeway_secs: i64,
     /// If set, the token's `iss` must equal this value.
     pub required_iss: Option<String>,
-    /// If set, this value must appear in the token's `aud` array.
-    pub required_aud: Option<String>,
+    /// If not empty, one of these values must appear in the token's `aud`.
+    pub required_aud: Vec<String>,
     /// If set, the token's `sub` must equal this value.
     pub required_sub: Option<String>,
     /// If set, reject any token whose `iat` is older than this
@@ -409,7 +409,7 @@ impl VerifyOpts {
         Self {
             leeway_secs: 0,
             required_iss: None,
-            required_aud: None,
+            required_aud: Vec::new(),
             required_sub: None,
             max_age_secs: None,
             validate_exp: true,
@@ -436,7 +436,7 @@ impl VerifyOpts {
     /// Require a specific entry in `aud`.
     #[must_use]
     pub fn aud(mut self, v: impl Into<String>) -> Self {
-        self.required_aud = Some(v.into());
+        self.required_aud.push(v.into());
         self
     }
 
@@ -744,7 +744,7 @@ pub fn verify_rs512(
 /// (`BEGIN PUBLIC KEY`, the JOSE / OIDC convention) and bare
 /// PKCS#1 (`BEGIN RSA PUBLIC KEY`). Returns `(modulus_be, exponent_be)`
 /// with leading zero bytes stripped - the shape ring expects.
-fn parse_rsa_public_key_pem(pem: &str) -> Result<(Vec<u8>, Vec<u8>), Error> {
+pub(crate) fn parse_rsa_public_key_pem(pem: &str) -> Result<(Vec<u8>, Vec<u8>), Error> {
     use std::io::Cursor;
     use x509_parser::pem::Pem;
     use x509_parser::prelude::FromDer;
@@ -800,7 +800,7 @@ fn strip_leading_zeros(bytes: &[u8]) -> Vec<u8> {
 /// Encodes an `RSAPublicKey` (PKCS#1) DER SEQUENCE from raw
 /// big-endian n and e bytes. The output is what ring's
 /// `RSA_PKCS1_*` verification algorithms accept as the public key.
-fn encode_rsa_public_key_der(n: &[u8], e: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_rsa_public_key_der(n: &[u8], e: &[u8]) -> Vec<u8> {
     let n_int = der_encode_integer(n);
     let e_int = der_encode_integer(e);
     let mut body = Vec::with_capacity(n_int.len() + e_int.len());
@@ -831,7 +831,7 @@ fn der_encode_integer(magnitude: &[u8]) -> Vec<u8> {
 
 /// Appends an ASN.1 DER definite-length encoding. Short-form for
 /// lengths < 128, long-form otherwise.
-fn der_encode_length(out: &mut Vec<u8>, len: usize) {
+pub(crate) fn der_encode_length(out: &mut Vec<u8>, len: usize) {
     if len < 0x80 {
         out.push(len as u8);
         return;
@@ -974,14 +974,15 @@ fn validate_claims(claims: &Claims, opts: &VerifyOpts) -> Result<(), Error> {
         }
     }
 
-    if let Some(want) = &opts.required_aud {
+    if !opts.required_aud.is_empty() {
+        let want = &opts.required_aud;
         let ok = claims
             .aud
             .as_ref()
-            .is_some_and(|v| v.iter().any(|a| a == want));
+            .is_some_and(|v| v.iter().any(|a| want.contains(a)));
         if !ok {
             return Err(Error::new(format!(
-                "jwt: aud does not contain required value {want:?}"
+                "jwt: aud does not contain any of {want:?}"
             )));
         }
     }
@@ -1070,7 +1071,7 @@ fn hmac_sha384(key: &[u8], message: &[u8]) -> [u8; 48] {
 
 const B64URL_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn b64url_encode(input: &[u8]) -> String {
+pub(crate) fn b64url_encode(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let mut i = 0;
     while i + 3 <= input.len() {
@@ -1096,7 +1097,7 @@ fn b64url_encode(input: &[u8]) -> String {
     out
 }
 
-fn b64url_decode(input: &str) -> Result<Vec<u8>, Error> {
+pub(crate) fn b64url_decode(input: &str) -> Result<Vec<u8>, Error> {
     // Strip any trailing padding the producer may have included.
     let trimmed = input.trim_end_matches('=');
     let bytes = trimmed.as_bytes();
@@ -1226,7 +1227,8 @@ pub fn verify_eddsa_json(
 /// the shared secret for the HS family and the PEM-encoded public key for
 /// the rest.
 ///
-/// `issuer` and `audience` are enforced when non-empty. Leaving them empty
+/// `issuer` and `audiences` are enforced when non-empty (the token's `aud`
+/// must contain one of `audiences`). Leaving them empty
 /// accepts a token from any issuer that signed with this key and any
 /// audience it was minted for, which is what makes cross-service replay
 /// possible - a service that shares a key with another must set them.
@@ -1238,16 +1240,18 @@ pub fn verify_json(
     key: &str,
     leeway: i64,
     issuer: &str,
-    audience: &str,
+    audiences: &[String],
 ) -> Result<String, Error> {
     let alg = Alg::from_str(alg)?;
     let mut opts = VerifyOpts::new().leeway(leeway);
     if !issuer.is_empty() {
         opts.required_iss = Some(issuer.to_string());
     }
-    if !audience.is_empty() {
-        opts.required_aud = Some(audience.to_string());
-    }
+    opts.required_aud = audiences
+        .iter()
+        .filter(|a| !a.is_empty())
+        .cloned()
+        .collect();
     let claims = if alg.is_hmac() {
         verify_hs(token, alg, key.as_bytes(), &opts)?
     } else if alg.is_rsa() {
